@@ -180,6 +180,18 @@ static void do_read_write(struct A314ScsiBase* base, struct Drive* d, struct IOS
         off_hi = ior->io_Actual; // TD64: high 32 bits of the byte offset
     }
 
+    ior->io_Actual = 0;
+    if ((off_lo | ior->io_Length) & (d->blocksize - 1))
+    {
+        ior->io_Error = IOERR_BADLENGTH;
+        return;
+    }
+    if (off_hi >> shift)
+    {
+        ior->io_Error = IOERR_BADADDRESS; // beyond a 32-bit LBA
+        return;
+    }
+
     // Byte offset (off_hi:off_lo) -> 32-bit LBA in block units (<= 2 TB).
     ULONG lba = (off_lo >> shift) | (shift ? (off_hi << (32 - shift)) : 0);
     ULONG blocks = ior->io_Length >> shift;
@@ -321,11 +333,22 @@ static void process_request(struct A314ScsiBase* base, struct IOStdReq* ior)
             break;
 
         case HD_SCSICMD:
-            ior->io_Error = a314_scsi(base, d, (struct SCSICmd*)ior->io_Data);
+            if (ior->io_Length < sizeof(struct SCSICmd))
+            {
+                ior->io_Error = IOERR_BADLENGTH;
+            }
+            else
+            {
+                ior->io_Error = a314_scsi(base, d, (struct SCSICmd*)ior->io_Data);
+            }
             break;
 
         case TD_GETGEOMETRY:
-            if (medium_in(d))
+            if (ior->io_Length < sizeof(struct DriveGeometry))
+            {
+                ior->io_Error = IOERR_BADLENGTH;
+            }
+            else if (medium_in(d))
             {
                 get_geometry(d, ior);
             }
@@ -676,7 +699,11 @@ static void begin_io(__reg("a6") struct A314ScsiBase* base,
     switch (ior->io_Command)
     {
         case NSCMD_DEVICEQUERY:
-            if (!device_query(ior))
+            if (ior->io_Length < sizeof(struct NSDeviceQueryResult))
+            {
+                ior->io_Error = IOERR_BADLENGTH;
+            }
+            else if (!device_query(ior))
             {
                 ior->io_Error = IOERR_NOCMD;
             }
