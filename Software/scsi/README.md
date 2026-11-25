@@ -43,3 +43,8 @@ one such as PFS3 that treats a partition as fixed. A partition still in use, by 
 file or a shell's current directory, stays but can't be used until a later
 disk has it again, or until it is no longer in use when the disk changes
 again. A DOS name already in use gets a suffix: `DH0` becomes `DH0_1`.
+
+Filesystems in the RDB are added to FileSystem.resource, unless it already
+has the same or a newer version, and are shared by all partitions of that
+DOS type. A partition whose filesystem isn't in its RDB uses the one in
+FileSystem.resource, such as the ROM's FFS.
