@@ -20,6 +20,15 @@ names them:
 
 The images go in `~/a314hdfs`.
 
+Every unit is removable. `scsi.py` checks the images every two seconds: an
+hdf that is removed, copied in, replaced or overwritten is seen by the Amiga
+as a disk change. After editing `scsi.conf`, reload it with
+
+    sudo pkill -HUP -f /opt/a314/scsi.py
+
+A unit that is added, removed or changed is then seen by the Amiga as a disk
+change in that unit.
+
 ## Amiga side
 
 Copy `a314scsi.device` to `DEVS:`. Running it as a command
@@ -27,3 +36,10 @@ Copy `a314scsi.device` to `DEVS:`. Running it as a command
 mounts the partitions. Made resident before DOS starts (e.g. with
 LoadModule), it mounts them at boot, and a partition with a boot priority can
 be booted from.
+
+When a disk changes, the partitions of the new disk are mounted, and those
+the new disk doesn't have are removed. Every filesystem sees the change, also
+one such as PFS3 that treats a partition as fixed. A partition still in use, by an open
+file or a shell's current directory, stays but can't be used until a later
+disk has it again, or until it is no longer in use when the disk changes
+again. A DOS name already in use gets a suffix: `DH0` becomes `DH0_1`.

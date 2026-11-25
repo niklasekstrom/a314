@@ -48,6 +48,8 @@ struct MountEntry
     char            drive_name[36];  // BCPL string
     char            exec_name[24];   // BCPL string
     struct BootNode boot_node;
+    struct Drive*   drive;
+    ULONG           changecount;     // the drive's, when the partition was read
 };
 
 static ULONG sum_block(const ULONG* p, ULONG longs)
@@ -125,13 +127,73 @@ static ULONG load_filesystems(struct A314ScsiBase* base, struct Drive* d, ULONG 
     return n;
 }
 
-static void mount_partition(struct A314ScsiBase* base, struct Drive* d, struct PartitionBlock* pb,
+// Are these BCPL names the same? DOS names are compared without regard to case.
+BOOL same_name(const char* a, const char* b)
+{
+    if (a[0] != b[0])
+    {
+        return FALSE;
+    }
+    for (UBYTE i = 1; i <= (UBYTE)a[0]; i++)
+    {
+        char ca = (a[i] >= 'a' && a[i] <= 'z') ? a[i] - ('a' - 'A') : a[i];
+        char cb = (b[i] >= 'a' && b[i] <= 'z') ? b[i] - ('a' - 'A') : b[i];
+        if (ca != cb)
+        {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+// Does a BootNode on the MountList have this BCPL name? Call under Forbid.
+static BOOL boot_name_taken(struct ExpansionBase* expansion, const char* bname)
+{
+    for (struct Node* n = expansion->MountList.lh_Head; n->ln_Succ; n = n->ln_Succ)
+    {
+        struct DeviceNode* dn = (struct DeviceNode*)((struct BootNode*)n)->bn_DeviceNode;
+        if (dn && dn->dn_Name && same_name((const char*)BADDR(dn->dn_Name), bname))
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+// DOS mounts the MountList's BootNodes at boot without checking their names,
+// so a name another BootNode has gets a suffix: "DH0" -> "DH0_1" .. "DH0_9".
+// Call under Forbid. FALSE: no free name.
+static BOOL unique_boot_name(struct ExpansionBase* expansion, char* bname)
+{
+    if (!boot_name_taken(expansion, bname))
+    {
+        return TRUE;
+    }
+    UBYTE len = bname[0];
+    if (len + 2 > MAX_DRIVE_NAME)
+    {
+        return FALSE;
+    }
+    bname[0] = len + 2;
+    bname[len + 1] = '_';
+    for (char c = '1'; c <= '9'; c++)
+    {
+        bname[len + 2] = c;
+        if (!boot_name_taken(expansion, bname))
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL mount_partition(struct A314ScsiBase* base, struct Drive* d, struct PartitionBlock* pb,
                             struct LoadedFS* fstab, ULONG fscount, struct ExpansionBase* expansion)
 {
     struct MountEntry* me = (struct MountEntry*)AllocMem(sizeof(struct MountEntry), MEMF_PUBLIC | MEMF_CLEAR);
     if (!me)
     {
-        return;
+        return FALSE;
     }
 
     const ULONG* env = (const ULONG*)pb->pb_Environment;
@@ -150,12 +212,15 @@ static void mount_partition(struct A314ScsiBase* base, struct Drive* d, struct P
 
     // Drive name (from the partition) and exec device name, as BCPL strings.
     UBYTE dn_len = ((const UBYTE*)pb->pb_DriveName)[0];
-    if (dn_len > 34)
+    if (dn_len > MAX_DRIVE_NAME)
     {
-        dn_len = 34;
+        dn_len = MAX_DRIVE_NAME;
     }
     set_bcpl(me->drive_name, (const char*)&pb->pb_DriveName[1], dn_len);
     set_bcpl(me->exec_name, device_name, (UBYTE)strlen(device_name));
+
+    me->drive = d;
+    me->changecount = d->changecount;
 
     me->fssm.fssm_Unit          = d->number * A314SCSI_UNIT_STEP;
     me->fssm.fssm_Device        = MKBADDR(me->exec_name);
@@ -208,18 +273,61 @@ static void mount_partition(struct A314ScsiBase* base, struct Drive* d, struct P
 
     kprintf("a314scsi: mount partition (bootpri=%ld bootable=%ld)\n", bootpri, (ULONG)bootable);
 
+    // Once DOS runs, the mount process renames against the DOS list instead.
     Forbid();
-    Enqueue(&expansion->MountList, &me->boot_node.bn_Node);
+    BOOL dosup = FindName(&SysBase->LibList, (STRPTR)DOSNAME) != NULL;
+    BOOL named = dosup || unique_boot_name(expansion, me->drive_name);
+    if (named)
+    {
+        Enqueue(&expansion->MountList, &me->boot_node.bn_Node);
+    }
     Permit();
+    if (!named)
+    {
+        kprintf("a314scsi: no free name for a partition\n");
+        FreeMem(me, sizeof(struct MountEntry));
+    }
+    return named;
 }
 
-void mount_drive(struct A314ScsiBase* base, struct Drive* d)
+// Was this DeviceNode made by mount_partition()?
+BOOL is_mount_entry(struct DeviceNode* dn)
 {
+    struct MountEntry* me = (struct MountEntry*)dn;
+    return dn->dn_Startup == MKBADDR(&me->fssm)
+        && me->fssm.fssm_Device == MKBADDR(me->exec_name)
+        && me->fssm.fssm_Environ == MKBADDR(me->env_vec);
+}
+
+// Free a partition that mount_partition() made and that is not mounted.
+void free_partition(struct DeviceNode* dn)
+{
+    FreeMem(dn, sizeof(struct MountEntry));
+}
+
+// The drive of a DeviceNode made by mount_partition(), or NULL.
+struct Drive* partition_drive(struct DeviceNode* dn)
+{
+    return is_mount_entry(dn) ? ((struct MountEntry*)dn)->drive : NULL;
+}
+
+// Was the partition read from its drive's current medium?
+BOOL partition_current(struct DeviceNode* dn)
+{
+    struct MountEntry* me = (struct MountEntry*)dn;
+    return me->changecount == me->drive->changecount;
+}
+
+// Add the drive's RDB partitions to the MountList. TRUE if any were added.
+BOOL mount_drive(struct A314ScsiBase* base, struct Drive* d)
+{
+    BOOL added = FALSE;
+
     kprintf("a314scsi: mount_drive unit=%ld blocksize=%ld\n", (ULONG)d->number, d->blocksize);
 
     if (d->flags & DRVF_MOUNTED)
     {
-        return;
+        return FALSE;
     }
 
     // One block buffer serves the whole routine: first the RDB scan, then each
@@ -228,7 +336,7 @@ void mount_drive(struct A314ScsiBase* base, struct Drive* d)
     if (!buf)
     {
         kprintf("a314scsi: mount_drive AllocMem FAILED\n");
-        return;
+        return FALSE;
     }
 
     // Find the RigidDiskBlock within the first few sectors.
@@ -288,7 +396,10 @@ void mount_drive(struct A314ScsiBase* base, struct Drive* d)
                 ULONG next = pb->pb_Next;
                 if (!(pb->pb_Flags & PBFF_NOMOUNT))
                 {
-                    mount_partition(base, d, pb, fstab, fscount, expansion);
+                    if (mount_partition(base, d, pb, fstab, fscount, expansion))
+                    {
+                        added = TRUE;
+                    }
                 }
                 part_block = next;
             }
@@ -303,4 +414,5 @@ void mount_drive(struct A314ScsiBase* base, struct Drive* d)
     }
 
     FreeMem(buf, d->blocksize);
+    return added;
 }

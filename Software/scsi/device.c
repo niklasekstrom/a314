@@ -46,6 +46,52 @@ struct Drive* find_drive(struct A314ScsiBase* base, UWORD number)
     return base->drives[number];
 }
 
+// Medium state of a unit, from TEST UNIT READY.
+#define MEDIUM_PRESENT  0
+#define MEDIUM_ABSENT   1
+#define MEDIUM_UNKNOWN  2   // the link failed; nothing is known
+
+static BOOL sense_key_is(struct Drive* d, LONG err, UBYTE key)
+{
+    return err == HFERR_BadStatus && (d->sense[2] & SCSI_SENSE_KEY_MASK) == key;
+}
+
+// Ask the unit about its medium and update DRVF_PRESENT, the capacity and
+// DRVF_WRITEPROT. *changed is set if the unit reported a medium change.
+static UBYTE probe_medium(struct A314ScsiBase* base, struct Drive* d, BOOL* changed)
+{
+    // UNIT ATTENTION is reported once per change; the next try then tells
+    // whether a medium is there.
+    LONG err = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        err = scsi_test_ready(base, d);
+        if (!sense_key_is(d, err, SCSI_SK_UNIT_ATTENTION))
+        {
+            break;
+        }
+        *changed = TRUE;
+    }
+
+    if (err == HFERR_BadStatus)
+    {
+        d->flags &= ~(DRVF_PRESENT | DRVF_WRITEPROT);
+        return MEDIUM_ABSENT;
+    }
+    if (err || scsi_read_capacity(base, d) != 0)
+    {
+        return MEDIUM_UNKNOWN;
+    }
+
+    d->flags &= ~DRVF_WRITEPROT;
+    scsi_mode_sense_wp(base, d);
+    d->flags |= DRVF_PRESENT;
+
+    kprintf("a314scsi: unit %ld blocks=%ld bs=%ld\n", (ULONG)d->number, d->blocks, d->blocksize);
+    return MEDIUM_PRESENT;
+}
+
+// Is there a unit at this number? Its medium may still be absent.
 static BOOL discover_drive(struct A314ScsiBase* base, struct Drive* d)
 {
     kprintf("a314scsi: discover unit %ld\n", (ULONG)d->number);
@@ -58,28 +104,8 @@ static BOOL discover_drive(struct A314ScsiBase* base, struct Drive* d)
 
     kprintf("a314scsi: INQUIRY type=%ld\n", (ULONG)d->devtype);
 
-    // A few TEST UNIT READY tries in case the medium needs a moment;
-    // the a314 round-trip itself paces the retries.
-    for (int i = 0; i < 5; i++)
-    {
-        if (scsi_test_ready(base, d) == 0)
-        {
-            break;
-        }
-    }
-
-    if (scsi_read_capacity(base, d) != 0)
-    {
-        kprintf("a314scsi: READ CAPACITY failed\n");
-        return FALSE;
-    }
-
-    scsi_mode_sense_wp(base, d);
-
-    d->flags |= DRVF_PRESENT;
-
-    kprintf("a314scsi: unit %ld blocks=%ld bs=%ld\n", (ULONG)d->number, d->blocks, d->blocksize);
-
+    BOOL changed = FALSE;
+    probe_medium(base, d, &changed);
     return TRUE;
 }
 
@@ -98,6 +124,8 @@ struct Drive* make_drive(struct A314ScsiBase* base, UWORD number)
     d->number = number;
     d->blocksize = 512;
     d->blockshift = 9;
+    NewList((struct List*)&d->changeints);
+    NewList((struct List*)&d->removeints);
 
     base->drives[number] = d;
 
@@ -209,6 +237,8 @@ static const UWORD nsd_supported[] =
     TD_CHANGENUM,
     TD_CHANGESTATE,
     TD_PROTSTATUS,
+    TD_ADDCHANGEINT,
+    TD_REMCHANGEINT,
     TD_GETGEOMETRY,
     TD_READ64,
     TD_WRITE64,
@@ -236,6 +266,12 @@ static BOOL device_query(struct IOStdReq* ior)
     return TRUE;
 }
 
+// Is there a medium for filesystems? A held one is not (see check_unit).
+static BOOL medium_in(struct Drive* d)
+{
+    return d && (d->flags & DRVF_PRESENT) && !d->ejected;
+}
+
 static void process_request(struct A314ScsiBase* base, struct IOStdReq* ior)
 {
     struct Drive* d = (struct Drive*)ior->io_Unit;
@@ -247,7 +283,7 @@ static void process_request(struct A314ScsiBase* base, struct IOStdReq* ior)
         case CMD_READ:
         case TD_READ64:
         case NSCMD_TD_READ64:
-            if (!d || !(d->flags & DRVF_PRESENT))
+            if (!medium_in(d))
             {
                 ior->io_Error = TDERR_DiskChanged;
             }
@@ -261,7 +297,7 @@ static void process_request(struct A314ScsiBase* base, struct IOStdReq* ior)
         case TD_FORMAT:
         case TD_WRITE64:
         case NSCMD_TD_WRITE64:
-            if (!d || !(d->flags & DRVF_PRESENT))
+            if (!medium_in(d))
             {
                 ior->io_Error = TDERR_DiskChanged;
             }
@@ -280,7 +316,7 @@ static void process_request(struct A314ScsiBase* base, struct IOStdReq* ior)
             break;
 
         case TD_GETGEOMETRY:
-            if (d && (d->flags & DRVF_PRESENT))
+            if (medium_in(d))
             {
                 get_geometry(d, ior);
             }
@@ -300,59 +336,138 @@ static void process_request(struct A314ScsiBase* base, struct IOStdReq* ior)
 // Processing task
 // ---------------------------------------------------------------------------
 
-// Seconds between connect/discovery attempts while no drive has been found.
+// Seconds between reconnect attempts while the link is down.
 #define RESCAN_SECS 5
 
-// Connect if needed and probe every unit the host might serve; absent units
-// fail INQUIRY in make_drive() and are skipped. Partitions of the drives found
-// are added to the MountList. TRUE if any drive is known.
-static BOOL discover_drives(struct A314ScsiBase* base)
+// Tell everyone who asked (TD_ADDCHANGEINT, TD_REMOVE) that the medium changed.
+static void notify_change(struct Drive* d)
 {
-    if (!base->connected && !a314_connect(base))
+    Forbid();
+    d->changecount++;
+    for (struct MinNode* n = d->changeints.mlh_Head; n->mln_Succ; n = n->mln_Succ)
+    {
+        struct IOStdReq* ior = (struct IOStdReq*)n;
+        Cause((struct Interrupt*)ior->io_Data);
+    }
+    for (struct MinNode* n = d->removeints.mlh_Head; n->mln_Succ; n = n->mln_Succ)
+    {
+        Cause(((struct RemoveInt*)n)->is);
+    }
+    Permit();
+}
+
+static BOOL dos_running(void)
+{
+    Forbid();
+    BOOL up = FindName(&SysBase->LibList, (STRPTR)DOSNAME) != NULL;
+    Permit();
+    return up;
+}
+
+// Bring a unit up to date with its medium. A unit seen for the first time is
+// discovered. TRUE if the mount process has work: partitions were added to
+// the MountList, or the unit is held.
+static BOOL check_unit(struct A314ScsiBase* base, UWORD number)
+{
+    UBYTE bit = 1 << number;
+    struct Drive* d = find_drive(base, number);
+    if (!d)
+    {
+        // Discovery takes the unit's UNIT ATTENTION.
+        d = make_drive(base, number);
+        base->uaunits &= ~bit;
+        return d && (d->flags & DRVF_PRESENT) && mount_drive(base, d);
+    }
+
+    BOOL changed = (base->uaunits & bit) != 0;
+    BOOL was = (d->flags & DRVF_PRESENT) != 0;
+    UBYTE state = probe_medium(base, d, &changed);
+    // The probe took the UNIT ATTENTION, so the change is handled here once.
+    base->uaunits &= ~bit;
+    if (state == MEDIUM_UNKNOWN)
+    {
+        if (changed)
+        {
+            base->uaunits |= bit;
+        }
+        return FALSE;
+    }
+
+    BOOL now = state == MEDIUM_PRESENT;
+    if (now == was && !changed)
     {
         return FALSE;
     }
 
-    BOOL found = FALSE;
-    for (UWORD unit = 0; unit < A314SCSI_MAX_DRIVES; unit++)
+    kprintf("a314scsi: unit %ld medium %s\n", (ULONG)number, now ? "changed" : "removed");
+    d->flags &= ~DRVF_MOUNTED;
+
+    // Once DOS runs, a new medium is an eject followed by an insert: the
+    // filesystems see no medium until the mount process has inhibited the
+    // unit's DOS devices, retired those the medium doesn't have, and inserts
+    // it (see mount_boot_nodes). A removed medium goes to the mount process
+    // too, for filesystems that notice a change only when inhibited.
+    BOOL hold = dos_running();
+    Forbid();
+    d->ejected = now && hold;
+    base->heldunits &= ~bit;
+    Permit();
+    notify_change(d);
+
+    BOOL added = now && mount_drive(base, d);
+    if (hold)
     {
-        struct Drive* d = make_drive(base, unit);
-        if (d)
-        {
-            mount_drive(base, d);
-            found = TRUE;
-        }
+        Forbid();
+        base->heldunits |= bit;
+        Permit();
     }
-    return found;
+    return added || hold;
+}
+
+// Show the filesystems the medium a unit was held ejected for, unless the
+// unit has changed again since changecount was read.
+void insert_medium(struct Drive* d, ULONG changecount)
+{
+    Forbid();
+    if (d->ejected && d->changecount == changecount)
+    {
+        d->ejected = FALSE;
+        notify_change(d);
+    }
+    Permit();
 }
 
 // Entry of the process that mounts partitions found after DOS is running.
 static void mounter(void)
 {
+    Forbid();
+    struct A314ScsiBase* base = (struct A314ScsiBase*)FindName(&SysBase->DeviceList, (STRPTR)device_name);
+    Permit();
+
     struct Library* ExpansionBase = OpenLibrary((STRPTR)EXPANSIONNAME, 0);
+    if (base && ExpansionBase)
+    {
+        mount_boot_nodes(ExpansionBase, base);
+    }
     if (ExpansionBase)
     {
-        mount_boot_nodes(ExpansionBase);
         CloseLibrary(ExpansionBase);
     }
 }
 
 // Drives found before DOS runs are mounted by DOS at boot, from the MountList.
 // Once DOS runs, nothing reads the MountList, so a process mounts them.
-static void start_mounter(void)
+static BOOL start_mounter(void)
 {
-    Forbid();
-    BOOL dosup = FindName(&SysBase->LibList, (STRPTR)DOSNAME) != NULL;
-    Permit();
-    if (!dosup)
+    if (!dos_running())
     {
-        return;
+        return FALSE;
     }
 
     struct Library* DOSBase = OpenLibrary((STRPTR)DOSNAME, 36);
     if (!DOSBase)
     {
-        return;
+        return FALSE;
     }
 
     // Everything a process would take from its parent is given, as the io
@@ -373,12 +488,14 @@ static void start_mounter(void)
         { NP_CopyVars,      FALSE },
         { TAG_DONE,         0 },
     };
-    if (!CreateNewProc(tags))
+    BOOL started = CreateNewProc(tags) != NULL;
+    if (!started)
     {
         kprintf("a314scsi: CreateNewProc FAILED\n");
     }
 
     CloseLibrary(DOSBase);
+    return started;
 }
 
 static void start_rescan_timer(struct A314ScsiBase* base)
@@ -390,17 +507,36 @@ static void start_rescan_timer(struct A314ScsiBase* base)
     base->rescanpending = TRUE;
 }
 
-static void rescan(struct A314ScsiBase* base)
+// Ask the units the host or a UNIT ATTENTION pointed at. Partitions found
+// once DOS runs are mounted by a process (see start_mounter).
+static void process_changes(struct A314ScsiBase* base)
 {
-    kprintf("a314scsi: rescan\n");
-    base->drivesfound = discover_drives(base);
-    if (base->drivesfound)
+    BOOL mounted = FALSE;
+    for (UWORD unit = 0; unit < A314SCSI_MAX_DRIVES && base->connected; unit++)
     {
-        start_mounter();
+        UBYTE bit = 1 << unit;
+        if ((base->changedunits | base->uaunits) & bit)
+        {
+            base->changedunits &= ~bit;
+            if (check_unit(base, unit))
+            {
+                mounted = TRUE;
+            }
+        }
     }
-    else
+    if (mounted && !start_mounter())
     {
-        start_rescan_timer(base);
+        // Without a mount process, the held units get their media now.
+        Forbid();
+        for (UWORD unit = 0; unit < A314SCSI_MAX_DRIVES; unit++)
+        {
+            if (base->heldunits & (1 << unit))
+            {
+                insert_medium(base->drives[unit], base->drives[unit]->changecount);
+            }
+        }
+        base->heldunits = 0;
+        Permit();
     }
 }
 
@@ -417,11 +553,15 @@ static void startup(struct A314ScsiBase* base)
 
     // a314.device was opened in init_device's caller context (see init_device).
     // Here in the io task we only connect - the reply port must be owned by this
-    // task, which does every subsequent A314 transaction.
-    base->drivesfound = discover_drives(base);
-    if (!base->drivesfound)
+    // task, which does every subsequent A314 transaction. Connecting marks every
+    // unit to be asked.
+    if (a314_connect(base))
     {
-        kprintf("a314scsi: no drives yet\n");
+        process_changes(base);
+    }
+    else
+    {
+        kprintf("a314scsi: not connected yet\n");
     }
 }
 
@@ -436,20 +576,12 @@ void task_body(void)
     if (base->inittask)
         Signal(base->inittask, base->initsig);
 
-    if (!base->reqport)
+    if (!base->reqport || !base->a314port)
         return; // startup failed; the device is unusable
 
-    // The rescan timer replies to a314port, which a314_connect() created.
-    ULONG waitmask = 1UL << base->reqport->mp_SigBit;
-    if (base->a314port)
-    {
-        waitmask |= 1UL << base->a314port->mp_SigBit;
-        base->rescantr = base->tmotr;
-        if (!base->drivesfound)
-        {
-            start_rescan_timer(base);
-        }
-    }
+    // readior, the a314 timeouts and rescantr all reply to a314port.
+    ULONG waitmask = (1UL << base->reqport->mp_SigBit) | (1UL << base->a314port->mp_SigBit);
+    base->rescantr = base->tmotr;
 
     for (;;)
     {
@@ -460,11 +592,23 @@ void task_body(void)
             ReplyMsg(&ior->io_Message);
         }
 
+        a314_poll(base);
+
         if (base->rescanpending && CheckIO((struct IORequest*)&base->rescantr))
         {
             WaitIO((struct IORequest*)&base->rescantr);
             base->rescanpending = FALSE;
-            rescan(base);
+            if (!base->connected)
+            {
+                a314_connect(base);
+            }
+        }
+
+        process_changes(base);
+
+        if (!base->connected && !base->rescanpending)
+        {
+            start_rescan_timer(base);
         }
 
         Wait(waitmask);
@@ -474,6 +618,46 @@ void task_body(void)
 // ---------------------------------------------------------------------------
 // Device vectors
 // ---------------------------------------------------------------------------
+
+// Set (is != NULL) or clear the TD_REMOVE interrupt of the opener with this
+// IORequest. FALSE: no memory.
+static BOOL set_remove_int(struct Drive* d, struct IORequest* ior, struct Interrupt* is)
+{
+    struct RemoveInt* fresh = NULL;
+    if (is)
+    {
+        fresh = (struct RemoveInt*)AllocMem(sizeof(struct RemoveInt), MEMF_PUBLIC | MEMF_CLEAR);
+        if (!fresh)
+        {
+            return FALSE;
+        }
+        fresh->ior = ior;
+        fresh->is = is;
+    }
+
+    Forbid();
+    struct RemoveInt* old = NULL;
+    for (struct MinNode* n = d->removeints.mlh_Head; n->mln_Succ; n = n->mln_Succ)
+    {
+        if (((struct RemoveInt*)n)->ior == ior)
+        {
+            old = (struct RemoveInt*)n;
+            Remove((struct Node*)n);
+            break;
+        }
+    }
+    if (fresh)
+    {
+        AddTail((struct List*)&d->removeints, (struct Node*)fresh);
+    }
+    Permit();
+
+    if (old)
+    {
+        FreeMem(old, sizeof(struct RemoveInt));
+    }
+    return TRUE;
+}
 
 static void begin_io(__reg("a6") struct A314ScsiBase* base,
                      __reg("a1") struct IOStdReq* ior)
@@ -492,14 +676,54 @@ static void begin_io(__reg("a6") struct A314ScsiBase* base,
         case TD_CHANGESTATE:
         {
             struct Drive* d = (struct Drive*)ior->io_Unit;
-            ior->io_Actual = (d && (d->flags & DRVF_PRESENT)) ? 0 : 1;
+            ior->io_Actual = medium_in(d) ? 0 : 1;
             break;
         }
 
         case TD_CHANGENUM:
-            // Fixed disk: the media never changes, so the count stays 0.
-            ior->io_Actual = 0;
+        {
+            struct Drive* d = (struct Drive*)ior->io_Unit;
+            ior->io_Actual = d ? d->changecount : 0;
             break;
+        }
+
+        case TD_ADDCHANGEINT:
+        {
+            // Kept, not replied, until TD_REMCHANGEINT; io_Data is the
+            // Interrupt to Cause() on every medium change.
+            struct Drive* d = (struct Drive*)ior->io_Unit;
+            if (!d)
+            {
+                ior->io_Error = IOERR_BADADDRESS;
+                break;
+            }
+            ior->io_Flags &= ~IOF_QUICK;
+            Forbid();
+            AddTail((struct List*)&d->changeints, &ior->io_Message.mn_Node);
+            Permit();
+            return;
+        }
+
+        case TD_REMCHANGEINT:
+            // The request that TD_ADDCHANGEINT kept, with its command changed.
+            Forbid();
+            Remove(&ior->io_Message.mn_Node);
+            Permit();
+            break;
+
+        case TD_REMOVE:
+        {
+            struct Drive* d = (struct Drive*)ior->io_Unit;
+            if (!d)
+            {
+                ior->io_Error = IOERR_BADADDRESS;
+            }
+            else if (!set_remove_int(d, (struct IORequest*)ior, (struct Interrupt*)ior->io_Data))
+            {
+                ior->io_Error = TDERR_NoMem;
+            }
+            break;
+        }
 
         case TD_PROTSTATUS:
         {
@@ -514,7 +738,6 @@ static void begin_io(__reg("a6") struct A314ScsiBase* base,
         case TD_SEEK:
         case TD_SEEK64:
         case NSCMD_TD_SEEK64:
-        case TD_REMOVE:
             // No-ops.
             break;
 
@@ -590,6 +813,10 @@ static BPTR close(__reg("a6") struct A314ScsiBase* base,
     {
         d->opencount--;
     }
+    if (d)
+    {
+        set_remove_int(d, (struct IORequest*)ior, NULL);
+    }
 
     ior->io_Unit = NULL;
     ior->io_Device = NULL;
@@ -641,6 +868,8 @@ static struct Library* init_device(__reg("a6") struct ExecBase* sys_base,
         base->configdev->cd_Rom.er_Type = ERTF_DIAGVALID;
         *(APTR*)&base->configdev->cd_Rom.er_Reserved0c = diag_area;
     }
+
+    InitSemaphore(&base->mountsem);
 
     BYTE sig = AllocSignal(-1);
     base->inittask = FindTask(NULL);
