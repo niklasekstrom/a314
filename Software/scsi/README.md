@@ -18,6 +18,9 @@ names them:
 `unit` is 0 to 3. A unit without `"rw": true` is write protected.
 `block_size` is 512 if left out.
 
+`"cdrom": true` makes the unit a CD-ROM drive, always write protected, for a
+CD image (ISO 9660) with `"block_size": 2048`.
+
 The images go in `~/a314hdfs`.
 
 Every unit is removable. `scsi.py` checks the images every two seconds: an
@@ -48,3 +51,15 @@ Filesystems in the RDB are added to FileSystem.resource, unless it already
 has the same or a newer version, and are shared by all partitions of that
 DOS type. A partition whose filesystem isn't in its RDB uses the one in
 FileSystem.resource, such as the ROM's FFS.
+
+A CD image has no RDB. When FileSystem.resource has a CD filesystem (DosType
+`CD01`), the image is mounted as `CD<unit>:`, and it can be booted from with
+boot priority -10 or by choosing it in the Early Startup menu. ODFileSystem
+(Aminet `disk/cdrom/ODFileSystem`) adds itself to FileSystem.resource when it
+is made resident with the devices:
+
+    LoadModule DEVS:a314.device DEVS:a314scsi.device L:ODFileSystem
+
+Otherwise a CD image is mounted with a mountlist for a CD filesystem, such as
+`DEVS:DOSDrivers/CD0` of AmigaOS 3.2, with `Device = a314scsi.device` and
+`Unit` the unit number times 10: unit 1 is `Unit = 10`.
