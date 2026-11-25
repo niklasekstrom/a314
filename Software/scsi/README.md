@@ -24,4 +24,6 @@ The images go in `~/a314hdfs`.
 
 Copy `a314scsi.device` to `DEVS:`. Running it as a command
 (`DEVS:a314scsi.device`, e.g. in `S:User-Startup`) loads the device and
-mounts the partitions.
+mounts the partitions. Made resident before DOS starts (e.g. with
+LoadModule), it mounts them at boot, and a partition with a boot priority can
+be booted from.
