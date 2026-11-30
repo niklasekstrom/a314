@@ -1479,6 +1479,10 @@ static void handle_pkt_connect(int channel_id, uint8_t *data, int plen)
                 args_arr.push_back(nullptr);
 
                 execvp(on_demand.program.c_str(), (char* const*) &args_arr[0]);
+
+                // The exec failed: this copy of a314d must not keep running
+                // alongside the real one
+                _exit(127);
             }
             else
             {
