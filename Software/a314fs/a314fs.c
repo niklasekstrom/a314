@@ -645,6 +645,19 @@ void action_parent(struct DosPacket *dp)
 	reply_packet(dp);
 }
 
+// Copies a name or comment (a BSTR) from a response into a FileInfoBlock
+// field of size bytes: cut short to fit whatever the Pi sent, and followed
+// by a NUL. Returns the length given in the response, to find what follows.
+static int copy_to_fib(char *dst, int size, char *src)
+{
+	int len = (unsigned char)src[0];
+	int n = len > size - 2 ? size - 2 : len;
+	memcpy(dst + 1, src + 1, n);
+	dst[0] = n;
+	dst[n + 1] = 0;
+	return len;
+}
+
 void action_examine_object(struct DosPacket *dp)
 {
 	struct FileLock *lock = (struct FileLock *)BADDR(dp->dp_Arg1);
@@ -670,13 +683,8 @@ void action_examine_object(struct DosPacket *dp)
 	}
 	else
 	{
-		int nlen = (unsigned char)(res->data[0]);
-		memcpy(fib->fib_FileName, res->data, nlen + 1);
-		fib->fib_FileName[nlen + 1] = 0;
-
-		int clen = (unsigned char)(res->data[nlen + 1]);
-		memcpy(fib->fib_Comment, &(res->data[nlen + 1]), clen + 1);
-		fib->fib_Comment[clen + 1] = 0;
+		int nlen = copy_to_fib(fib->fib_FileName, sizeof(fib->fib_FileName), res->data);
+		copy_to_fib(fib->fib_Comment, sizeof(fib->fib_Comment), &(res->data[nlen + 1]));
 
 		fib->fib_DiskKey = res->disk_key;
 		fib->fib_DirEntryType = res->entry_type;
@@ -721,13 +729,8 @@ void action_examine_next(struct DosPacket *dp)
 	}
 	else
 	{
-		int nlen = (unsigned char)(res->data[0]);
-		memcpy(fib->fib_FileName, res->data, nlen + 1);
-		fib->fib_FileName[nlen + 1] = 0;
-
-		int clen = (unsigned char)(res->data[nlen + 1]);
-		memcpy(fib->fib_Comment, &(res->data[nlen + 1]), clen + 1);
-		fib->fib_Comment[clen + 1] = 0;
+		int nlen = copy_to_fib(fib->fib_FileName, sizeof(fib->fib_FileName), res->data);
+		copy_to_fib(fib->fib_Comment, sizeof(fib->fib_Comment), &(res->data[nlen + 1]));
 
 		fib->fib_DiskKey = res->disk_key;
 		fib->fib_DirEntryType = res->entry_type;
@@ -771,13 +774,8 @@ void action_examine_fh(struct DosPacket *dp)
 	}
 	else
 	{
-		int nlen = (unsigned char)(res->data[0]);
-		memcpy(fib->fib_FileName, res->data, nlen + 1);
-		fib->fib_FileName[nlen + 1] = 0;
-
-		int clen = (unsigned char)(res->data[nlen + 1]);
-		memcpy(fib->fib_Comment, &(res->data[nlen + 1]), clen + 1);
-		fib->fib_Comment[clen + 1] = 0;
+		int nlen = copy_to_fib(fib->fib_FileName, sizeof(fib->fib_FileName), res->data);
+		copy_to_fib(fib->fib_Comment, sizeof(fib->fib_Comment), &(res->data[nlen + 1]));
 
 		fib->fib_DiskKey = res->disk_key;
 		fib->fib_DirEntryType = res->entry_type;

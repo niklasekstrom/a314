@@ -370,6 +370,24 @@ def dmt_to_mtime(days, mins, ticks):
     days += 2922 # Days between 1970-01-01 and 1978-01-01
     return days * 86400 + mins * 60 + ticks // 50
 
+# The FileInfoBlock on the Amiga has room for a name of 106 characters and a
+# comment of 78 (a314fs.c cuts them to that), and the response must fit in
+# the request buffer: 256 bytes, of which the first two are has_response
+FIB_NAME_MAX = 106
+FIB_COMMENT_MAX = 78
+REQ_RES_BUF_SIZE = 256
+
+def to_bstr(s, maxlen):
+    b = s.encode('latin-1', 'ignore')[:maxlen]
+    return bytes([len(b)]) + b
+
+def examine_response(disk_key, type_, size, protection, days, mins, ticks, fn, comment):
+    size = min(size, 2 ** 31 - 1)
+    res = struct.pack('>HHHhIIIII', 1, 0, disk_key, type_, size, protection, days, mins, ticks)
+    res += to_bstr(fn, FIB_NAME_MAX) + to_bstr(comment, FIB_COMMENT_MAX)
+    assert len(res) <= REQ_RES_BUF_SIZE - 2
+    return res
+
 def process_examine_object(key):
     logger.debug('ACTION_EXAMINE_OBJECT, key: %s', key)
     ol = locks[key]
@@ -392,10 +410,7 @@ def process_examine_object(key):
         type_ = ST_USERDIR
         ol.entry_it = os.scandir(path)
 
-    size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
-    return struct.pack('>HHHhIIIII', 1, 0, 666, type_, size, protection, days, mins, ticks) + fn + comment
+    return examine_response(666, type_, size, protection, days, mins, ticks, fn, comment)
 
 def process_examine_next(key, disk_key):
     logger.debug('ACTION_EXAMINE_NEXT, key: %s, disk_key: %s', key, disk_key)
@@ -431,16 +446,14 @@ def process_examine_next(key, disk_key):
         size = 0
         type_ = ST_USERDIR
 
-    size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
-    return struct.pack('>HHHhIIIII', 1, 0, disk_key, type_, size, protection, days, mins, ticks) + fn + comment
+    return examine_response(disk_key, type_, size, protection, days, mins, ticks, fn, comment)
 
 def process_examine_fh(arg1):
     logger.debug('ACTION_EXAMINE_FH, arg1: %s', arg1)
 
     fn = open_file_handles[arg1].f.name
     path = os.path.realpath(fn)
+    fn = os.path.basename(fn)
     days, mins, ticks = mtime_to_dmt(os.path.getmtime(path))
     protection, comment = read_metadata(path)
 
@@ -451,10 +464,7 @@ def process_examine_fh(arg1):
         size = 0
         type_ = ST_USERDIR
 
-    size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
-    return struct.pack('>HHHhIIIII', 1, 0, 666, type_, size, protection, days, mins, ticks) + fn + comment
+    return examine_response(666, type_, size, protection, days, mins, ticks, fn, comment)
 
 
 next_fp = first_key()
