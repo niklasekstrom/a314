@@ -404,44 +404,57 @@ void wait_for_response()
 	}
 }
 
+#define EXCHANGE_OK 0
+#define EXCHANGE_NOT_SENT 1
+#define EXCHANGE_NO_RESPONSE 2
+
 // Sends the request in the request buffer and gets the response into it.
-// FALSE if the connection to the Pi failed (it was reset, e.g. when a314d
-// was restarted); then the buffer still holds the request.
-static BOOL exchange(int len)
+// If the connection to the Pi failed (it was reset, e.g. when a314d was
+// restarted): EXCHANGE_NOT_SENT if the request didn't reach the Pi (the
+// buffer still holds it), EXCHANGE_NO_RESPONSE if it did, but no response
+// came back.
+static int exchange(int len)
 {
 	if (!request_buffer_in_a314_memory)
 		WriteMemA314(request_buffer_address, request_buffer, len);
 	ULONG buf[2] = {request_buffer_address, len};
 	if (a314_write((char *)&buf[0], 8) != A314_WRITE_OK)
-		return FALSE;
+		return EXCHANGE_NOT_SENT;
 	if (a314_read((char *)&buf[1], 4) != A314_READ_OK)
-		return FALSE;
+		return EXCHANGE_NO_RESPONSE;
 	len = buf[1];
 	if (len < 0 || len > REQ_RES_BUF_SIZE)
 		len = REQ_RES_BUF_SIZE;
 	if (!request_buffer_in_a314_memory)
 		ReadMemA314(request_buffer, request_buffer_address, len);
-	return TRUE;
+	return EXCHANGE_OK;
 }
 
 void write_req_and_wait_for_res(int len)
 {
-	if (exchange(len))
+	int result = exchange(len);
+	if (result == EXCHANGE_OK)
 		return;
 
-	// The connection was reset: connect again, and send the request once
-	// more (the service starts afresh, so it may not know the lock or file
-	// asked about, and says so). Without this, the request would be taken
-	// for its own response: a read would then copy a length made of the
-	// request's bytes, and could overwrite all of memory.
+	// The connection was reset: connect again. Without this, the request
+	// would be taken for its own response: a read would then copy a length
+	// made of the request's bytes, and could overwrite all of memory.
 	dbg("Connection to the Pi lost, connecting again\n");
 	a314_reset();
-	if (a314_connect("a314fs") == A314_CONNECT_OK && exchange(len))
+	BOOL connected = a314_connect("a314fs") == A314_CONNECT_OK;
+
+	// A request that never reached the Pi is sent once more. The service
+	// has started afresh and doesn't know the locks and files of the one
+	// before: it answers a request about one of those with
+	// ERROR_INVALID_LOCK. A request that did reach the Pi is not sent
+	// again, as it may have been carried out (a write, delete or rename
+	// must not be done twice); it fails, below.
+	if (connected && result == EXCHANGE_NOT_SENT && exchange(len) == EXCHANGE_OK)
 		return;
 
-	// No a314fs service on the Pi: a failure (every response starts with
-	// has_response, success, error_code), so that DOS says no disk is there
-	// and a retry connects again
+	// A failure (every response starts with has_response, success,
+	// error_code), so that DOS says no disk is there and a retry connects
+	// again if there is no a314fs service on the Pi
 	short *res = (short *)request_buffer;
 	res[0] = 0;
 	res[1] = 0;

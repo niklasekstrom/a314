@@ -13,6 +13,7 @@ import glob
 import logging
 import json
 import shutil
+import random
 
 logging.basicConfig(format = '%(levelname)s, %(asctime)s, %(name)s, line %(lineno)d: %(message)s')
 logger = logging.getLogger(__name__)
@@ -214,7 +215,13 @@ class ObjectLock(object):
 
 locks = {}
 
-next_key = 1
+# Keys for locks and file handles start at a random value, so that the keys
+# the Amiga still holds from an earlier run of this service (a314fs connects
+# again after a314d was restarted) are unlikely to name new objects
+def first_key():
+    return random.randrange(0x40000000, 0x7fff0000)
+
+next_key = first_key()
 
 def get_key():
     global next_key
@@ -450,7 +457,7 @@ def process_examine_fh(arg1):
     return struct.pack('>HHHhIIIII', 1, 0, 666, type_, size, protection, days, mins, ticks) + fn + comment
 
 
-next_fp = 1
+next_fp = first_key()
 
 open_file_handles = {}
 
@@ -816,6 +823,15 @@ def process_request(req):
         logger.warning('Unsupported action %d (a314d/a314fs)', rtype)
         return struct.pack('>HH', 0, ERROR_ACTION_NOT_KNOWN)
 
+def process_request_from_amiga(req):
+    # The Amiga can still hold locks and file handles from an earlier run of
+    # this service: a request about one that isn't known fails
+    try:
+        return process_request(req)
+    except KeyError as e:
+        logger.warning('Unknown lock or file handle %s', e)
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
+
 done = False
 
 try:
@@ -855,7 +871,7 @@ while not done:
     elif ptype == MSG_DATA:
         address, length = struct.unpack('>II', payload)
         req = read_mem(address + 2, length - 2)
-        res = process_request(req)
+        res = process_request_from_amiga(req)
         write_mem(address + 2, res)
         send_data(stream_id, struct.pack('>I', len(res) + 2))
     elif ptype == MSG_EOS:
