@@ -4,12 +4,14 @@
     XREF    _cli_main
     XDEF    _diag_area
 
-    incdir  "/opt/ndk32/Include_I"
-
-    include exec/nodes.i
-    include exec/resident.i
-    include libraries/configregs.i
-    include lvo/exec_lib.i
+RTC_MATCHWORD:  equ    $4afc
+RTF_COLDSTART:  equ    (1<<0)
+RTF_AUTOINIT:   equ    (1<<7)
+RT_INIT:        equ    22
+NT_DEVICE:      equ    3
+DAC_WORDWIDE:   equ    $80
+DAC_CONFIGTIME: equ    $10
+_LVOFindResident: equ  -96
 
 VERSION:        equ    1
 PRIORITY:       equ    -5
