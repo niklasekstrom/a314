@@ -1425,8 +1425,71 @@ static void create_and_enqueue_packet(LogicalChannel *ch, uint8_t type, uint8_t 
         memcpy(&pb.data[0], data, length);
 }
 
+// Tells the Amiga that a stream it believes open is gone: a channel with
+// only a RESET in its queue, which goes away once the RESET is sent. Used
+// for streams this a314d knows nothing of, e.g. after a314d was restarted
+// without closing them (it crashed): the Amiga's a314.device closes such a
+// stream on the RESET, and its program connects again; a RESET for a
+// stream the Amiga doesn't have is ignored there.
+static void reset_unknown_channel(int channel_id)
+{
+    channels.emplace_back();
+
+    auto &ch = channels.back();
+    ch.channel_id = channel_id;
+    ch.association = nullptr;
+    ch.stream_id = 0;
+    ch.got_eos_from_ami = false;
+    ch.got_eos_from_client = false;
+
+    create_and_enqueue_packet(&ch, PKT_RESET, nullptr, 0);
+}
+
+static LogicalChannel *find_channel(int channel_id)
+{
+    for (auto &ch : channels)
+        if (ch.channel_id == channel_id)
+            return &ch;
+    return nullptr;
+}
+
+// Set until the first time the Amiga is heard from: then every stream id
+// that a314d has no channel for is reset (see reset_unknown_channel)
+static bool reset_stale_streams = true;
+
+static void reset_stale_streams_once()
+{
+    if (!reset_stale_streams)
+        return;
+    reset_stale_streams = false;
+
+    int n = 0;
+    // a314.device gives streams odd ids
+    for (int id = 1; id < 256; id += 2)
+    {
+        if (!find_channel(id))
+        {
+            reset_unknown_channel(id);
+            n++;
+        }
+    }
+    logger_info("Reset %d stream ids, in case the Amiga still has streams from before a314d started\n", n);
+}
+
 static void handle_pkt_connect(int channel_id, uint8_t *data, int plen)
 {
+    for (auto it = channels.begin(); it != channels.end(); it++)
+    {
+        if (it->channel_id == channel_id && it->association == nullptr)
+        {
+            // Only a RESET waiting to be sent (reset_unknown_channel):
+            // the Amiga has already moved on and reuses the id
+            clear_packet_queue(&*it);
+            channels.erase(it);
+            break;
+        }
+    }
+
     for (auto &ch : channels)
     {
         if (ch.channel_id == channel_id)
@@ -1571,20 +1634,26 @@ static void handle_pkt_connect(int channel_id, uint8_t *data, int plen)
 
 static void handle_pkt_data(int channel_id, uint8_t *data, int plen)
 {
-    for (auto &ch : channels)
+    LogicalChannel *ch = find_channel(channel_id);
+    if (!ch)
     {
-        if (ch.channel_id == channel_id)
-        {
-            if (ch.association != nullptr && !ch.got_eos_from_ami)
-                create_and_send_msg(ch.association, MSG_DATA, ch.stream_id, data, plen);
-
-            break;
-        }
+        // A stream a314d doesn't know (from before it started)
+        reset_unknown_channel(channel_id);
+        return;
     }
+
+    if (ch->association != nullptr && !ch->got_eos_from_ami)
+        create_and_send_msg(ch->association, MSG_DATA, ch->stream_id, data, plen);
 }
 
 static void handle_pkt_eos(int channel_id)
 {
+    if (!find_channel(channel_id))
+    {
+        reset_unknown_channel(channel_id);
+        return;
+    }
+
     for (auto &ch : channels)
     {
         if (ch.channel_id == channel_id)
@@ -1821,6 +1890,7 @@ static void handle_a314_irq()
     read_channel_status();
 
     receive_from_a2r();
+    reset_stale_streams_once();
     flush_send_queue();
 
     write_channel_status();
@@ -1851,6 +1921,7 @@ static void handle_a314_irq()
         read_channel_status();
 
         receive_from_a2r();
+        reset_stale_streams_once();
         flush_send_queue();
 
         write_channel_status();
@@ -1901,6 +1972,7 @@ static void handle_a314_irq()
     }
 
     receive_from_a2r();
+    reset_stale_streams_once();
     flush_send_queue();
 
     write_channel_status();
