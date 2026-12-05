@@ -1201,19 +1201,38 @@ static void handle_msg_deregister_req(ClientConnection *cc)
     create_and_send_msg(cc, MSG_DEREGISTER_RES, 0, &result, 1);
 }
 
+// The largest piece of shared memory read or written at a time: reads and
+// writes go through tx_buf and rx_buf (64 kB, with a few bytes of header
+// for SPI), so a service asking for more must not overrun them.
+#define MAX_MEM_CHUNK           32768
+
 static void handle_msg_read_mem_req(ClientConnection *cc)
 {
     uint32_t address = *(uint32_t *)&(cc->payload[0]);
     uint32_t length = *(uint32_t *)&(cc->payload[4]);
 
+    if (length <= MAX_MEM_CHUNK)
+    {
 #if defined(MODEL_TD)
-    // This is an optimization to save a memcpy.
-    spi_read_shm_rxbuf(address, length);
-    create_and_send_msg(cc, MSG_READ_MEM_RES, 0, &rx_buf[READ_SRAM_HDR_LEN], length);
+        // This is an optimization to save a memcpy.
+        spi_read_shm_rxbuf(address, length);
+        create_and_send_msg(cc, MSG_READ_MEM_RES, 0, &rx_buf[READ_SRAM_HDR_LEN], length);
 #else
-    read_shm(rx_buf, address, length);
-    create_and_send_msg(cc, MSG_READ_MEM_RES, 0, rx_buf, length);
+        read_shm(rx_buf, address, length);
+        create_and_send_msg(cc, MSG_READ_MEM_RES, 0, rx_buf, length);
 #endif
+        return;
+    }
+
+    // More than fits in rx_buf: read it a piece at a time
+    std::vector<uint8_t> data(length);
+    for (uint32_t done = 0; done < length; )
+    {
+        uint32_t n = std::min<uint32_t>(length - done, MAX_MEM_CHUNK);
+        read_shm(&data[done], address + done, n);
+        done += n;
+    }
+    create_and_send_msg(cc, MSG_READ_MEM_RES, 0, &data[0], length);
 }
 
 static void handle_msg_write_mem_req(ClientConnection *cc)
@@ -1221,7 +1240,13 @@ static void handle_msg_write_mem_req(ClientConnection *cc)
     uint32_t address = *(uint32_t *)&(cc->payload[0]);
     uint32_t length = cc->payload.size() - 4;
 
-    write_shm(address, &(cc->payload[4]), length);
+    // A piece at a time, so as not to overrun tx_buf
+    for (uint32_t done = 0; done < length; )
+    {
+        uint32_t n = std::min<uint32_t>(length - done, MAX_MEM_CHUNK);
+        write_shm(address + done, &(cc->payload[4 + done]), n);
+        done += n;
+    }
 
     create_and_send_msg(cc, MSG_WRITE_MEM_RES, 0, nullptr, 0);
 }
