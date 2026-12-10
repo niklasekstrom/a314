@@ -76,3 +76,8 @@ endif
 
 ${BIN}/C/A314shd: a314device/a314.h a314sh/a314shd.c
 	${VC} a314sh/a314shd.c -lamiga -o ${BIN}/C/A314shd
+${BIN}/Install_A314: install/Install_A314
+	cp install/Install_A314 ${BIN}/Install_A314
+${BIN}/Install_A314.info: install/Install_A314.info
+	cp install/Install_A314.info ${BIN}/Install_A314.info
+all: ${BIN}/Install_A314 ${BIN}/Install_A314.info
