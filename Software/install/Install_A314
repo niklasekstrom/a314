@@ -1,0 +1,771 @@
+; -------------------------------------------------------
+; A314 - Installer Script
+; Requires the Commodore Installer 43.3+ (ships with AmigaOS 3.1;
+; on 2.04/3.0 copy it to C: first). The A314 drivers themselves state
+; no minimum Kickstart, so the script does not check one.
+;
+; Ships in a314-amiga.zip next to Devs/, L/ and C/ (Makefile-amiga copies
+; it into bin_amiga). Written for release v1.3.
+;
+; Extract a314-amiga.zip, then double-click the Install_A314 icon in the
+; extracted folder, or run:
+;   Installer Install_A314
+;
+; Driver files and commands are overwritten (that is the update path).
+; Config files (DEVS:a314.config, the Roadshow files) are KEPT unless you
+; choose to replace them; a replaced file is first saved as <name>.bak
+; (once - an existing .bak, i.e. your original file, is never overwritten).
+; -------------------------------------------------------
+
+(complete 0)
+
+; status lines collected for the final summary
+(set cp_state "")
+(set ml_state "")
+(set su_done 0)
+(set rs_wrote "")
+(set rs_kept "")
+(set bak_made 0)
+; lines for the A314 block in S:User-Startup
+(set su_cmds "")
+
+; -------------------------------------------------------
+; Sanity check - verify we are in the right folder
+; -------------------------------------------------------
+
+(if (not (exists "Devs/a314disk.device"))
+    (abort
+        "Could not find the A314 device files.\n\n"
+        "Please run the Installer from inside the extracted "
+        "A314 archive folder (the one with Devs, L and C in it)."
+    )
+)
+
+(complete 5)
+
+; -------------------------------------------------------
+; Hardware connection type
+; -------------------------------------------------------
+
+(set hw_choice
+    (askchoice
+        (prompt "Which A314 hardware variant are you installing?")
+        (help   "Select the option that matches your hardware.\n\n"
+                "Clockport (a314-cp): For the A314-cp board. Works with "
+                "any Amiga that has a clockport expansion slot.\n\n"
+                "Front Expansion (a314-fe): For the A314-1000. Uses the "
+                "Amiga 1000 front expansion port.\n\n"
+                "Trapdoor (a314-td): For the A314-500 and A314-600. Uses "
+                "the Amiga 500/600 trapdoor expansion slot.")
+        (choices "Clockport        (Amigas with a clockport)"
+                 "Front Expansion  (Amiga 1000)"
+                 "Trapdoor         (A314-500 / A314-600)")
+        (default 0)
+    )
+)
+
+(set hw_device
+    (select hw_choice
+        "a314-cp.device"
+        "a314-fe.device"
+        "a314-td.device"
+    )
+)
+
+(if (not (exists (cat "Devs/" hw_device)))
+    (abort
+        "Could not find \"" hw_device "\" in the Devs folder.\n\n"
+        "Please run the Installer from inside the extracted "
+        "A314 archive folder."
+    )
+)
+
+; a drawer called DEVS:a314.device (an archive copied in by hand) would
+; stop the driver copy halfway - say so before anything is changed
+(if (= (exists "DEVS:a314.device") 2)
+    (abort
+        "DEVS:a314.device is a drawer, not the A314 driver.\n\n"
+        "Move or delete that drawer, then run the installer again."
+    )
+)
+
+(complete 10)
+
+; -------------------------------------------------------
+; Clockport config (a314-cp only) - keep or (re)create
+; -------------------------------------------------------
+
+(set write_cpcfg 0)
+(if (= hw_choice 0)
+    (
+        (set write_cpcfg 1)
+        (if (exists "DEVS:a314.config")
+            (
+                (set write_cpcfg
+                    (askbool
+                        (prompt "DEVS:a314.config already exists.\n\n"
+                                "Keep your clockport settings, or "
+                                "replace them?")
+                        (help   "Keep: the file is left alone.\n\n"
+                                "Replace: you choose the address and "
+                                "interrupt again and the old file is saved "
+                                "as DEVS:a314.config.bak (unless a .bak "
+                                "already exists).")
+                        (choices "Keep existing" "Replace")
+                        (default 1)
+                    )
+                )
+                ; askbool returns 1 for the FIRST choice (Keep) - invert it
+                (if write_cpcfg (set write_cpcfg 0) (set write_cpcfg 1))
+            )
+        )
+    )
+)
+
+(if write_cpcfg
+    (
+        (set cp_address
+            (askstring
+                (prompt "Enter the clockport address (hexadecimal).\n\n"
+                        "Default: D80001\n\n"
+                        "Change this only if your clockport is at a "
+                        "non-standard address.")
+                (help   "The ClockportAddress is the hardware address of "
+                        "the clockport expansion slot in hexadecimal.\n\n"
+                        "D80001 is correct for the standard clockport on "
+                        "most Amigas. Only change this if you know your "
+                        "clockport is mapped to a different address.")
+                (default "D80001")
+            )
+        )
+
+        (set cp_interrupt
+            (askchoice
+                (prompt "Select the interrupt to use for the A314-cp.")
+                (help   "The A314-cp can use one of three interrupts.\n\n"
+                        "INT6 is the default and works on most machines.\n\n"
+                        "Vertical blank (INT3) can be used as an "
+                        "alternative if INT6 causes conflicts.\n\n"
+                        "INT2 is available if the other two do not work.")
+                (choices "INT6  (default)"
+                         "Vertical blank  (INT3)"
+                         "INT2")
+                (default 0)
+            )
+        )
+
+        (set cp_interrupt_val
+            (select cp_interrupt "6" "3" "2")
+        )
+    )
+)
+
+(complete 15)
+
+; -------------------------------------------------------
+; Optional parts - asked up front, installed below
+; -------------------------------------------------------
+
+(set want_fs
+    (askbool
+        (prompt "Install the A314 Pi filesystem handler (a314fs)?\n\n"
+                "It mounts the Raspberry Pi's Linux filesystem\n"
+                "as an Amiga volume (PI0:).")
+        (help   "a314fs is a filesystem handler that uses a314.device "
+                "to access the Raspberry Pi's storage directly.\n\n"
+                "With its MountList entry in place, mount the Pi volume "
+                "with:\n"
+                "  Mount PI0: FROM DEVS:MountList\n\n"
+                "This gives you read/write access to Pi files, making it "
+                "easy to move files between the Amiga and the Pi.")
+        (default 1)
+        (choices "Yes" "No")
+    )
+)
+
+(set want_disk
+    (askbool
+        (prompt "Install the A314 disk service (a314disk.device)?\n\n"
+                "It mounts ADF or HDF images stored on the\n"
+                "Raspberry Pi as drives PD0: to PD3:.")
+        (help   "a314disk.device is the driver for the A314 disk "
+                "service.\n\n"
+                "Once installed, the drives are mounted with:\n"
+                "  Mount PD0: FROM DEVS:MountList\n\n"
+                "Images are inserted and ejected from the Raspberry Pi "
+                "side. ADF images are treated as floppies; HDF images "
+                "must be a multiple of 16 kB and at least 1 MB.\n\n"
+                "The driver is also romable: it can be added to a custom "
+                "Kickstart to boot from a virtual drive.")
+        (default 1)
+        (choices "Yes" "No")
+    )
+)
+
+(set want_scsi 0)
+(if (exists "Devs/a314scsi.device")
+    (set want_scsi
+        (askbool
+            (prompt "Install the A314 SCSI service (a314scsi.device)?\n\n"
+                    "It gives the Amiga up to four hard disk images\n"
+                    "(RDB hdf) or CD images on the Pi, and mounts\n"
+                    "their partitions.")
+            (help   "a314scsi.device serves the images listed in "
+                    "/etc/opt/a314/scsi.conf on the Pi. Running it as a "
+                    "command (DEVS:a314scsi.device) loads the device and "
+                    "mounts the partitions; the installer can add that "
+                    "line to S:User-Startup for you.\n\n"
+                    "To boot from an image instead, make the device "
+                    "resident before DOS starts, e.g. with LoadModule - "
+                    "see Software/scsi/README.md upstream.")
+            (default 0)
+            (choices "Yes" "No")
+        )
+    )
+)
+
+(set want_usb 0)
+(set have_poseidon 0)
+(if (or (exists "C:AddUSBHardware") (exists "DEVS:USBHardware"))
+    (set have_poseidon 1)
+)
+(if (exists "Devs/a314usb.device")
+    (set want_usb
+        (askbool
+            (prompt "Install the A314 USB bridge (a314usb.device)?\n\n"
+                    "Poseidon then gets the USB devices plugged into\n"
+                    "the Raspberry Pi."
+                    (if have_poseidon "" "\n\nPoseidon was not found on this Amiga."))
+            (help   "a314usb.device is a Poseidon hardware driver. It is "
+                    "copied to DEVS:USBHardware/ and then added to "
+                    "Poseidon as hardware unit 0, in Trident or with\n"
+                    "  AddUSBHardware DEVICE=DEVS:USBHardware/a314usb.device\n\n"
+                    "Poseidon 4.5 is tested. The Pi side is set up by "
+                    "install-pi.sh; /etc/opt/a314/usbbridge.conf picks "
+                    "which of the Pi's devices the Amiga gets.")
+            (default have_poseidon)
+            (choices "Yes" "No")
+        )
+    )
+)
+
+(complete 25)
+
+; -------------------------------------------------------
+; Commands -> C:
+; -------------------------------------------------------
+
+(working "Copying the A314 commands to C:")
+(copyfiles
+    (prompt "Copying the A314 commands to C:")
+    (help @copyfiles-help)
+    (source "C")
+    (dest "C:")
+    (all)
+    (nogauge)
+)
+
+; a zip extracted on another OS can lose the e bit - set it on every command
+(foreach "C" "#?"
+    (if (< @each-type 0)
+        (protect (tackon "C:" @each-name) "+e")
+    )
+)
+
+(complete 35)
+
+; -------------------------------------------------------
+; Hardware driver -> DEVS:a314.device
+; -------------------------------------------------------
+
+(copyfiles
+    (prompt "Copying " hw_device " to DEVS:a314.device")
+    (help @copyfiles-help)
+    (source (cat "Devs/" hw_device))
+    (dest "DEVS:")
+    (newname "a314.device")
+    (nogauge)
+)
+
+(if write_cpcfg
+    (
+        (if (and (exists "DEVS:a314.config")
+                 (not (exists "DEVS:a314.config.bak")))
+            ((run "Copy >NIL: DEVS:a314.config DEVS:a314.config.bak CLONE") (set bak_made 1))
+        )
+        (textfile
+            (dest "DEVS:a314.config")
+            (append (cat "ClockportAddress = " cp_address "\n"
+                         "Interrupt = " cp_interrupt_val "\n"))
+        )
+        (set cp_state ", a314.config")
+    )
+    (if (= hw_choice 0)
+        (set cp_state ", a314.config (kept)")
+    )
+)
+
+(complete 45)
+
+; -------------------------------------------------------
+; Optional drivers
+; -------------------------------------------------------
+
+(if want_fs
+    (
+        (copyfiles
+            (prompt "Copying a314fs to L:")
+            (help @copyfiles-help)
+            (source "L/a314fs")
+            (dest "L:")
+            (nogauge)
+        )
+    )
+)
+
+(if want_disk
+    (
+        (copyfiles
+            (prompt "Copying a314disk.device to DEVS:")
+            (help @copyfiles-help)
+            (source "Devs/a314disk.device")
+            (dest "DEVS:")
+            (nogauge)
+        )
+    )
+)
+
+(if want_scsi
+    (
+        (copyfiles
+            (prompt "Copying a314scsi.device to DEVS:")
+            (help @copyfiles-help)
+            (source "Devs/a314scsi.device")
+            (dest "DEVS:")
+            (nogauge)
+        )
+        (if (askbool
+                (prompt "Mount the A314 SCSI disks at every boot?\n\n"
+                        "This adds the line\n"
+                        "  DEVS:a314scsi.device\n"
+                        "to the A314 block in S:User-Startup.")
+                (help   "Running a314scsi.device as a command loads it "
+                        "and mounts the partitions of the images the Pi "
+                        "serves. Without this line, run it yourself when "
+                        "you want the disks.")
+                (default 1)
+                (choices "Yes" "No")
+            )
+            (set su_cmds (cat su_cmds "DEVS:a314scsi.device\n"))
+        )
+    )
+)
+
+(if want_usb
+    (
+        (if (not (exists "DEVS:USBHardware"))
+            (makedir "DEVS:USBHardware")
+        )
+        (copyfiles
+            (prompt "Copying a314usb.device to DEVS:USBHardware/")
+            (help @copyfiles-help)
+            (source "Devs/a314usb.device")
+            (dest "DEVS:USBHardware")
+            (nogauge)
+        )
+    )
+)
+
+(complete 55)
+
+; -------------------------------------------------------
+; a314eth.device -> DEVS:Networks/
+; -------------------------------------------------------
+
+(if (not (exists "DEVS:Networks"))
+    (makedir "DEVS:Networks")
+)
+(copyfiles
+    (prompt "Copying a314eth.device to DEVS:Networks/")
+    (help @copyfiles-help)
+    (source "Devs/a314eth.device")
+    (dest "DEVS:Networks")
+    (nogauge)
+)
+
+(complete 62)
+
+; -------------------------------------------------------
+; MountList - offer to append to DEVS:MountList
+; -------------------------------------------------------
+
+(set ml_ok 0)
+(if (or want_fs want_disk)
+    (if (askbool
+            (prompt "Append the A314 entries (PI0:, PD0: to PD3:)\n"
+                    "to DEVS:MountList?")
+            (help   "The A314 MountList holds the entries that tell AmigaOS "
+                    "how to mount the Pi volume (PI0:) and the virtual "
+                    "drives (PD0: to PD3:).\n\n"
+                    "Yes appends them to DEVS:MountList (the old file is "
+                    "saved once as DEVS:MountList.bak). If A314 entries "
+                    "are already there, nothing is added. Choose No to do "
+                    "it by hand from Devs/MountList in the archive.")
+            (default 1)
+            (choices "Yes" "No")
+        )
+        (
+            (if (not (exists "Devs/MountList"))
+                (abort
+                    "Could not find MountList in the Devs folder.\n\n"
+                    "Please run the Installer from inside the extracted "
+                    "A314 archive folder."
+                )
+            )
+            (set ml_ok 1)
+            ; already appended by an earlier run? (Search: 0 = found, 5 = not)
+            (set ml_has_a314 0)
+            (if (exists "DEVS:MountList")
+                (if (= (run "Search >NIL: DEVS:MountList a314 QUIET") 0)
+                    (set ml_has_a314 1)
+                )
+            )
+            (if ml_has_a314
+                (set ml_state "MountList: A314 entries already there")
+                (
+                    (if (and (exists "DEVS:MountList")
+                             (not (exists "DEVS:MountList.bak")))
+                        ((run "Copy >NIL: DEVS:MountList DEVS:MountList.bak CLONE") (set bak_made 1))
+                    )
+                    (run "Echo \"\" >>DEVS:MountList")
+                    (run "Type Devs/MountList >>DEVS:MountList")
+                    (set ml_state "MountList: A314 entries added")
+                )
+            )
+        )
+    )
+)
+
+(if (and want_fs ml_ok)
+    (if (askbool
+            (prompt "Mount the Pi volume PI0: at every boot?\n\n"
+                    "This adds  Mount PI0: FROM DEVS:MountList\n"
+                    "to the A314 block in S:User-Startup.\n\n"
+                    "Workbench waits for PI0: while it loads: if the\n"
+                    "Pi is not up yet, Workbench waits for it.")
+            (help   "PI0: is mounted at once (Mount = 1 in its entry), "
+                    "and Workbench waits for every mounted volume when it "
+                    "starts. With an A314 whose Pi is not answering, or "
+                    "after a cold power-on where the Pi boots slower than "
+                    "the Amiga, Workbench can wait a long time.\n\n"
+                    "Without this line, mount PI0: yourself when you "
+                    "want it, with the same command in a Shell.")
+            (default 0)
+            (choices "Yes" "No")
+        )
+        (set su_cmds (cat su_cmds "Mount PI0: FROM DEVS:MountList\n"))
+    )
+)
+
+(complete 70)
+
+; -------------------------------------------------------
+; A314shd - remote shell daemon (optional, at boot)
+; -------------------------------------------------------
+
+(if (exists "C/A314shd")
+    (if (askbool
+            (prompt "Start A314shd at every boot?\n\n"
+                    "A314shd lets the a314sh command on the Pi run\n"
+                    "Shell commands on this Amiga.")
+            (help   "This adds\n"
+                    "  Run >NIL: C:A314shd\n"
+                    "to the A314 block in S:User-Startup. Anyone who can "
+                    "log in to the Pi can then run commands on the Amiga "
+                    "with a314sh. Without it, start the daemon yourself "
+                    "when you need it.")
+            (default 0)
+            (choices "Yes" "No")
+        )
+        (set su_cmds (cat su_cmds "Run >NIL: C:A314shd\n"))
+    )
+)
+
+(if (<> su_cmds "")
+    (
+        ; an A314 block already there is replaced - save the file once first
+        (if (and (exists "S:User-Startup")
+                 (not (exists "S:User-Startup.bak")))
+            (if (= (run "Search >NIL: S:User-Startup \";BEGIN A314\" QUIET") 0)
+                ((run "Copy >NIL: S:User-Startup S:User-Startup.bak CLONE") (set bak_made 1))
+            )
+        )
+        (startup "A314"
+            (prompt "Add these lines to S:User-Startup?\n\n" su_cmds)
+            (help   "The lines go in a block between ;BEGIN A314 and "
+                    ";END A314 in S:User-Startup. Running the installer "
+                    "again replaces that block.")
+            ; FailAt 21: a line that fails (Pi not up yet, no A314 fitted)
+            ; must not stop the rest of the boot
+            (command "FailAt 21\n" su_cmds "FailAt 10\n")
+        )
+        (set su_done 1)
+    )
+)
+
+(complete 78)
+
+; -------------------------------------------------------
+; TCP/IP stack
+; -------------------------------------------------------
+
+(set tcpip_choice
+    (askchoice
+        (prompt "Set up A314 Ethernet (a314eth.device) for which\n"
+                "TCP/IP stack?")
+        (help   "a314eth.device passes Ethernet frames to the tap0 "
+                "interface on the Raspberry Pi, which routes them to your "
+                "network (install-pi.sh sets this up; see "
+                "Software/ethernet/README.md upstream).\n\n"
+                "Roadshow: the installer writes the interface, route and "
+                "DNS files.\n\n"
+                "Miami: the installer shows the settings to enter in the "
+                "Miami GUI.\n\n"
+                "Skip: no TCP/IP configuration.")
+        (choices "Roadshow"
+                 "Miami"
+                 "Skip / configure manually later")
+        (default 0)
+    )
+)
+
+(if (< tcpip_choice 2)
+    (
+        (set eth_address
+            (askstring
+                (prompt "IP address of the Amiga on the Pi's network.")
+                (help   "install-pi.sh gives the Pi's tap0 interface "
+                        "192.168.2.1, and the Amiga 192.168.2.2. Change "
+                        "this only if you set up the Pi differently.")
+                (default "192.168.2.2")
+            )
+        )
+        (set eth_netmask
+            (askstring
+                (prompt "Subnet mask.")
+                (help   "255.255.255.0 matches the install-pi.sh setup.")
+                (default "255.255.255.0")
+            )
+        )
+        (set eth_gateway
+            (askstring
+                (prompt "Gateway: the Pi's tap0 address.")
+                (help   "install-pi.sh gives tap0 the address 192.168.2.1. "
+                        "The Pi routes the Amiga's traffic to your "
+                        "network from there.")
+                (default "192.168.2.1")
+            )
+        )
+        (set eth_dns
+            (askstring
+                (prompt "DNS server.\n\n"
+                        "  8.8.8.8  Google\n"
+                        "  1.1.1.1  Cloudflare\n"
+                        "  or your router's address")
+                (help   "The DNS server turns names such as aminet.net "
+                        "into addresses. Any server the Pi can reach "
+                        "works.")
+                (default "8.8.8.8")
+            )
+        )
+    )
+)
+
+; -------------------------------------------------------
+; Roadshow configuration - each file kept unless replaced
+; -------------------------------------------------------
+
+(if (= tcpip_choice 0)
+    (
+        (if (not (exists "DEVS:NetInterfaces"))
+            (makedir "DEVS:NetInterfaces")
+        )
+        (if (not (exists "DEVS:Internet"))
+            (makedir "DEVS:Internet")
+        )
+
+        (set w_iface 1)
+        (if (exists "DEVS:NetInterfaces/A314Eth")
+            (
+                (set w_iface
+                    (askbool
+                        (prompt "DEVS:NetInterfaces/A314Eth already exists.\n\n"
+                                "Keep it, or replace it?")
+                        (help   "Replace saves the old file as "
+                                "DEVS:NetInterfaces/A314Eth.bak (unless "
+                                "a .bak already exists).")
+                        (choices "Keep existing" "Replace")
+                        (default 1)
+                    )
+                )
+                (if w_iface (set w_iface 0) (set w_iface 1))
+            )
+        )
+        (if w_iface
+            (
+                (if (and (exists "DEVS:NetInterfaces/A314Eth")
+                         (not (exists "DEVS:NetInterfaces/A314Eth.bak")))
+                    ((run "Copy >NIL: DEVS:NetInterfaces/A314Eth DEVS:NetInterfaces/A314Eth.bak CLONE") (set bak_made 1))
+                )
+                (textfile
+                    (dest "DEVS:NetInterfaces/A314Eth")
+                    (append (cat "device=a314eth.device\n"
+                                 "address=" eth_address "\n"
+                                 "netmask=" eth_netmask "\n"))
+                )
+                (set rs_wrote (cat rs_wrote " A314Eth"))
+            )
+            (set rs_kept (cat rs_kept " A314Eth"))
+        )
+
+        (set w_routes 1)
+        (if (exists "DEVS:Internet/routes")
+            (
+                (set w_routes
+                    (askbool
+                        (prompt "DEVS:Internet/routes already exists.\n\n"
+                                "Keep it, or replace it with the default "
+                                "route via " eth_gateway "?")
+                        (help   "This file is shared by every interface. "
+                                "Replace saves the old file as "
+                                "DEVS:Internet/routes.bak (unless a .bak "
+                                "already exists).")
+                        (choices "Keep existing" "Replace")
+                        (default 1)
+                    )
+                )
+                (if w_routes (set w_routes 0) (set w_routes 1))
+            )
+        )
+        (if w_routes
+            (
+                (if (and (exists "DEVS:Internet/routes")
+                         (not (exists "DEVS:Internet/routes.bak")))
+                    ((run "Copy >NIL: DEVS:Internet/routes DEVS:Internet/routes.bak CLONE") (set bak_made 1))
+                )
+                (textfile
+                    (dest "DEVS:Internet/routes")
+                    (append (cat "default " eth_gateway "\n"))
+                )
+                (set rs_wrote (cat rs_wrote " routes"))
+            )
+            (set rs_kept (cat rs_kept " routes"))
+        )
+
+        (set w_dns 1)
+        (if (exists "DEVS:Internet/name_resolution")
+            (
+                (set w_dns
+                    (askbool
+                        (prompt "DEVS:Internet/name_resolution already "
+                                "exists.\n\n"
+                                "Keep it, or replace it with nameserver "
+                                eth_dns "?")
+                        (help   "This file is shared by every interface. "
+                                "Replace saves the old file as "
+                                "DEVS:Internet/name_resolution.bak (unless "
+                                "a .bak already exists).")
+                        (choices "Keep existing" "Replace")
+                        (default 1)
+                    )
+                )
+                (if w_dns (set w_dns 0) (set w_dns 1))
+            )
+        )
+        (if w_dns
+            (
+                (if (and (exists "DEVS:Internet/name_resolution")
+                         (not (exists "DEVS:Internet/name_resolution.bak")))
+                    ((run "Copy >NIL: DEVS:Internet/name_resolution DEVS:Internet/name_resolution.bak CLONE") (set bak_made 1))
+                )
+                (textfile
+                    (dest "DEVS:Internet/name_resolution")
+                    (append (cat "nameserver " eth_dns "\n"))
+                )
+                (set rs_wrote (cat rs_wrote " name_resolution"))
+            )
+            (set rs_kept (cat rs_kept " name_resolution"))
+        )
+    )
+)
+
+; -------------------------------------------------------
+; Miami configuration instructions
+; -------------------------------------------------------
+
+(if (= tcpip_choice 1)
+    (
+        (message
+            "Miami - Hardware device setup\n\n"
+            "1. Open Miami and go to Hardware\n"
+            "2. Click New and select Ethernet\n"
+            "3. Name it: a314eth\n"
+            "4. Set Type to: SANA-II driver\n"
+            "5. Set Driver to: DEVS:Networks/a314eth.device\n"
+            "6. Click OK" (all))
+        (message
+            "Miami - Network interface setup\n\n"
+            "1. Go to Interfaces and click New\n"
+            "2. Select Ethernet and Internet, click OK\n"
+            "3. Select the a314eth device, click OK\n"
+            "4. Set IP to Static:  " eth_address "\n"
+            "5. Set Netmask to Static:  " eth_netmask "\n"
+            "6. Set Gateway to Static:  " eth_gateway "\n"
+            "7. Click OK" (all))
+        (message
+            "Miami - DNS nameserver setup\n\n"
+            "1. Go to Database\n"
+            "2. Select DNS servers from the spinner\n"
+            "3. Click Add and type in " eth_dns "\n"
+            "4. Press Enter to confirm\n\n"
+            "Remember to save your settings!" (all))
+    )
+)
+
+(complete 100)
+
+; -------------------------------------------------------
+; Done - a short summary (it has to fit the Installer window)
+; -------------------------------------------------------
+
+(set drv_list "a314eth")
+(if want_disk (set drv_list (cat drv_list ", a314disk")))
+(if want_scsi (set drv_list (cat drv_list ", a314scsi")))
+(if want_usb (set drv_list (cat drv_list ", a314usb")))
+
+(message
+    "A314 installation complete!\n\n"
+    "C: A314 commands\n"
+    "DEVS: a314.device (" (select hw_choice "a314-cp" "a314-fe" "a314-td") ")" cp_state "\n"
+    "Drivers: " drv_list "\n"
+    (if want_fs "L:a314fs\n" "")
+    (if (<> ml_state "") (cat ml_state "\n") "")
+    (if su_done "S:User-Startup: A314 block\n" "")
+    (if (<> rs_wrote "") (cat "Roadshow, written:" rs_wrote "\n") "")
+    (if (<> rs_kept "") (cat "Roadshow, kept:" rs_kept "\n") "")
+    (if bak_made "Replaced files were saved as .bak first.\n" "")
+    "\nReboot for the changes to take effect."
+    (all)
+)
+
+(if want_usb
+    (message
+        "Last step for the USB bridge:\n\n"
+        "Add a314usb.device to Poseidon as hardware\n"
+        "unit 0, in Trident or with\n\n"
+        "AddUSBHardware\n"
+        "  DEVICE=DEVS:USBHardware/a314usb.device\n\n"
+        "(give the full path)." (all))
+)
+
+(exit (quiet))
