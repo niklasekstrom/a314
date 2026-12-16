@@ -55,6 +55,19 @@ system still using the drive shows read or write errors.
 `port_count` is the number of ports on the Amiga's root hub, and so the most
 devices the Amiga can have at once.
 
+## Device resets and bulk polls
+
+When the Amiga resets a port of the root hub, the device on it is really
+reset. The Pi keeps its USB devices powered while the Amiga reboots, so
+otherwise they would go on as the last session left them.
+
+A bulk IN transfer request with the flag `USB_BULK_FLAG_POLL` only looks
+whether the device has data: without any, the answer is
+`USB_STATUS_NAK_TIMEOUT` after a few milliseconds. It is for devices that send
+when they like, such as network adapters; a read that waits would hold up the
+other transfers. The root hub's `bcdDevice` is 1.01 or higher when the bridge
+knows the flag, and older bridges ignore it.
+
 ## Memory
 
 `a314usb.device` takes a 4 KB buffer of A314 memory for control and bulk

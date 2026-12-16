@@ -32,6 +32,10 @@
 // after its header; this is the most it can carry.
 #define USB_INT_DATA_MAX         192
 
+// Flags of a bulk transfer request. IN poll: answer NAK_TIMEOUT within a few
+// milliseconds when the device has no data now (root hub bcdDevice >= 1.01)
+#define USB_BULK_FLAG_POLL       0x01
+
 // Transfer Status Codes
 #define USB_STATUS_OK              0
 #define USB_STATUS_STALL           1

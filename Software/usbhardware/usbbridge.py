@@ -83,6 +83,9 @@ INT_READ_TIMEOUT_MS = 500
 # Reports an interrupt reader holds for the Amiga; older ones are dropped
 INT_QUEUE_MAX = 64
 
+# A bulk IN poll's read timeout (USB_BULK_FLAG_POLL)
+BULK_POLL_TIMEOUT_MS = 2
+
 # How long attached devices show as disconnected when a client connects
 REPLUG_DELAY_S = 1.0
 # How often the host's USB devices are checked for changes
@@ -187,7 +190,7 @@ class RootHub:
             0x08,        # bMaxPacketSize0
             0x27, 0x06,  # idVendor (0x0627)
             0x00, 0x00,  # idProduct
-            0x00, 0x01,  # bcdDevice
+            0x01, 0x01,  # bcdDevice 1.01: bulk IN polls (USB_BULK_FLAG_POLL)
             0x01,        # iManufacturer
             0x02,        # iProduct
             0x00,        # iSerial
@@ -441,6 +444,17 @@ class UsbBridgeService:
         except usb.core.USBError:
             pass
 
+    def reset_device(self, port, dev):
+        """A port reset from the Amiga resets the device, as on a real hub. The
+        Pi keeps it powered when the Amiga is reset, so without this it still
+        runs as the last session left it: a WiFi adapter refused its firmware."""
+        if hasattr(dev, 'handle_control_transfer'):
+            return
+        try:
+            dev.reset()
+        except (usb.core.USBError, NotImplementedError) as e:
+            logger.warning(f"Could not reset the device on port {port}: {e}")
+
     def release_all_devices(self, give_back=False):
         for dev in list(self.devices.values()) + list(self.replug.values()):
             self.release_device(dev, give_back)
@@ -593,6 +607,7 @@ class UsbBridgeService:
                             for addr, (p, d) in list(self.dev_addr_map.items()):
                                 if p == port:
                                     del self.dev_addr_map[addr]
+                            self.reset_device(port, self.devices[port])
                             self.enumerating_device = (port, self.devices[port])
                             logger.info(f"Port {port} reset -> enumerate at addr 0")
                 data_out, status = self.root_hub.handle_control_transfer(
@@ -842,7 +857,8 @@ class UsbBridgeService:
 
         try:
             if is_in:
-                result = dev.read(endpoint, in_read_length(length, max_pkt), timeout=5000)
+                timeout = BULK_POLL_TIMEOUT_MS if flags & USB_BULK_FLAG_POLL else 5000
+                result = dev.read(endpoint, in_read_length(length, max_pkt), timeout=timeout)
                 data_out = bytes(result)
                 if len(data_out) > length:
                     logger.warning(f"Bulk IN overrun: ep={endpoint:02x} asked {length}, got {len(data_out)}")
