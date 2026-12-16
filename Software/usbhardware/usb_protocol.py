@@ -27,6 +27,14 @@ USB_ABORT_TRANSFER_RES = 14
 # after its header; this is the most it can carry.
 USB_INT_DATA_MAX = 192
 
+# Flags of a bulk transfer request
+# IN: only look whether the device has data now. Without any, the answer is
+# USB_STATUS_NAK_TIMEOUT after a few milliseconds, not seconds. For devices
+# that send when they like (network adapters): a read that waits would hold
+# up every other transfer. The root hub's bcdDevice is 1.01 or higher when
+# the bridge knows this flag; older ones ignore it.
+USB_BULK_FLAG_POLL = 0x01
+
 # Transfer Status Codes
 USB_STATUS_OK = 0
 USB_STATUS_STALL = 1
