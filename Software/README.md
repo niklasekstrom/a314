@@ -40,6 +40,15 @@ Note that in the Devs directory there are multiple different versions of a314.de
 `a314-td.device`, `a314-cp.device`, `a314-fe.device`.
 Copy only the version that matches your A314 hardware and rename it to `a314.device`.
 
+The release archive also has an installer, `Install_A314` (needs the Commodore Installer
+43.3 or newer, which comes with AmigaOS 3.1 and later). Double-click its icon in the extracted
+folder: it asks which A314 variant you have, copies the commands to `C:`, the matching driver
+to `DEVS:a314.device` and `a314eth.device` to `DEVS:Networks/`, and offers the optional parts
+(a314fs, a314disk, a314scsi, a314usb, the MountList entries, boot-time lines in
+`S:User-Startup`, and the Roadshow files for a314eth). Existing configuration files are kept
+unless you choose to replace them, and a replaced file is saved as `.bak` first. The source is
+in `install/`.
+
 After these files are copied to the Amiga it should be possible to run the pi command.
 The pi command can be invoked by `pi` without any arguments to get an interactive bash terminal,
 or with arguments to run a particular Linux command.
