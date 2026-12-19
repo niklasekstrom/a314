@@ -234,8 +234,10 @@ def find_path(key, name):
 
     if key == 0:
         cp = ()
-    else:
+    elif key in locks:
         cp = locks[key].path
+    else:
+        return None
 
     while name:
         i = name.find('/')
@@ -252,7 +254,12 @@ def find_path(key, name):
             cp = cp[:-1]
         else:
             p = '.' if len(cp) == 0 else '/'.join(cp)
-            entries = os.listdir(p)
+            # Fix: a path component that is a file (e.g. DOpus/xad browsing
+            # "arc.lha/subdir") raised NotADirectoryError and killed a314fs.
+            try:
+                entries = os.listdir(p)
+            except OSError:
+                return None
             found = False
             for e in entries:
                 if comp.lower() == e.lower():
@@ -333,13 +340,22 @@ def process_free_lock(key):
 
 def process_copy_dir(prev_key):
     logger.debug('ACTION_COPY_DIR, prev_key: %s', prev_key)
-    ol = locks[prev_key]
+    if prev_key == 0:
+        ol = ObjectLock(0, SHARED_LOCK, ())
+    elif prev_key in locks:
+        ol = locks[prev_key]
+    else:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     key = get_key()
     locks[key] = ObjectLock(key, ol.mode, ol.path)
     return struct.pack('>HHI', 1, 0, key)
 
 def process_parent(prev_key):
     logger.debug('ACTION_PARENT, prev_key: %s', prev_key)
+    if prev_key == 0:
+        return struct.pack('>HHI', 1, 0, 0)
+    if prev_key not in locks:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     ol = locks[prev_key]
     if len(ol.path) == 0:
         key = 0
@@ -347,6 +363,19 @@ def process_parent(prev_key):
         key = get_key()
         locks[key] = ObjectLock(key, SHARED_LOCK, ol.path[:-1])
     return struct.pack('>HHI', 1, 0, key)
+
+FIB_NAME_MAX = 107     # fib_FileName[108] incl. length byte
+FIB_COMMENT_MAX = 79   # fib_Comment[80]
+
+def bstr(s, maxlen):
+    # Encode first, then prefix the length: the old code counted characters
+    # before 'ignore' dropped non-latin-1 ones, so the length byte could be
+    # larger than the data and the Amiga copied garbage past the FIB.
+    b = s.encode('latin-1', 'replace')[:maxlen]
+    return bytes((len(b),)) + b
+
+def lock_path(ol):
+    return '.' if len(ol.path) == 0 else '/'.join(ol.path)
 
 def mtime_to_dmt(mtime):
     mtime = int(mtime)
@@ -361,7 +390,12 @@ def mtime_to_dmt(mtime):
 
 def process_examine_object(key):
     logger.debug('ACTION_EXAMINE_OBJECT, key: %s', key)
-    ol = locks[key]
+    if key == 0:
+        ol = ObjectLock(0, SHARED_LOCK, ())
+    elif key in locks:
+        ol = locks[key]
+    else:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
 
     if len(ol.path) == 0:
         fn = 'PiDisk'
@@ -369,6 +403,9 @@ def process_examine_object(key):
     else:
         fn = ol.path[-1]
         path = '/'.join(ol.path)
+
+    if not os.path.exists(path):
+        return struct.pack('>HH', 0, ERROR_OBJECT_NOT_FOUND)
 
     days, mins, ticks = mtime_to_dmt(os.path.getmtime(path))
     protection, comment = read_metadata(path)
@@ -382,35 +419,45 @@ def process_examine_object(key):
         ol.entry_it = os.scandir(path)
 
     size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
+    fn = bstr(fn, FIB_NAME_MAX)
+    comment = bstr(comment, FIB_COMMENT_MAX)
     return struct.pack('>HHHhIIIII', 1, 0, 666, type_, size, protection, days, mins, ticks) + fn + comment
 
 def process_examine_next(key, disk_key):
     logger.debug('ACTION_EXAMINE_NEXT, key: %s, disk_key: %s', key, disk_key)
+    if key == 0:
+        return struct.pack('>HH', 0, ERROR_OBJECT_WRONG_TYPE)
+    if key not in locks:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     ol = locks[key]
-
-    if len(ol.path) == 0:
-        path = '.'
-    else:
-        path = '/'.join(ol.path)
+    path = lock_path(ol)
 
     if not os.path.isdir(path):
         return struct.pack('>HH', 0, ERROR_OBJECT_WRONG_TYPE)
 
-    disk_key += 1
+    if ol.entry_it is None:
+        # ExamineNext without a preceding Examine on this lock (e.g. on a
+        # DupLock()ed lock): start the listing instead of crashing.
+        ol.entry_it = os.scandir(path)
 
-    entry = next(ol.entry_it, None)
-    while entry and entry.name.endswith(METAFILE_EXTENSION):
+    disk_key = (disk_key + 1) & 0x7fff
+
+    while True:
         entry = next(ol.entry_it, None)
+        if not entry:
+            return struct.pack('>HH', 0, ERROR_NO_MORE_ENTRIES)
+        if entry.name.endswith(METAFILE_EXTENSION):
+            continue
+        fn = entry.name
+        path = ('/'.join(ol.path + (fn,)))
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            # Dangling symlink etc.: skip instead of crashing.
+            continue
+        break
 
-    if not entry:
-        return struct.pack('>HH', 0, ERROR_NO_MORE_ENTRIES)
-
-    fn = entry.name
-    path = ('/'.join(ol.path + (fn,)))
-
-    days, mins, ticks = mtime_to_dmt(entry.stat().st_mtime)
+    days, mins, ticks = mtime_to_dmt(mtime)
     protection, comment = read_metadata(path)
 
     if os.path.isfile(path):
@@ -421,15 +468,18 @@ def process_examine_next(key, disk_key):
         type_ = ST_USERDIR
 
     size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
+    fn = bstr(fn, FIB_NAME_MAX)
+    comment = bstr(comment, FIB_COMMENT_MAX)
     return struct.pack('>HHHhIIIII', 1, 0, disk_key, type_, size, protection, days, mins, ticks) + fn + comment
 
 def process_examine_fh(arg1):
     logger.debug('ACTION_EXAMINE_FH, arg1: %s', arg1)
 
-    fn = open_file_handles[arg1].f.name
-    path = os.path.realpath(fn)
+    if arg1 not in open_file_handles:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
+    path = os.path.realpath(open_file_handles[arg1].f.name)
+    # Only the file name belongs in fib_FileName, not the whole Pi path.
+    fn = os.path.basename(path)
     days, mins, ticks = mtime_to_dmt(os.path.getmtime(path))
     protection, comment = read_metadata(path)
 
@@ -441,8 +491,8 @@ def process_examine_fh(arg1):
         type_ = ST_USERDIR
 
     size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
+    fn = bstr(fn, FIB_NAME_MAX)
+    comment = bstr(comment, FIB_COMMENT_MAX)
     return struct.pack('>HHHhIIIII', 1, 0, 666, type_, size, protection, days, mins, ticks) + fn + comment
 
 
@@ -522,6 +572,8 @@ def process_findxxx(mode, key, name):
 
 def process_read(arg1, address, length):
     logger.debug('ACTION_READ, arg1: %s, address: %s, length: %s', arg1, address, length)
+    if arg1 not in open_file_handles:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     protection = open_file_handles[arg1].p
     if protection & 0x8:
         return struct.pack('>HH', 0, ERROR_READ_PROTECTED)
@@ -533,6 +585,8 @@ def process_read(arg1, address, length):
 
 def process_write(arg1, address, length):
     logger.debug('ACTION_WRITE, arg1: %s, address: %s, length: %s', arg1, address, length)
+    if arg1 not in open_file_handles:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     protection = open_file_handles[arg1].p
     if protection & 0x4:
         return struct.pack('>HH', 0, ERROR_WRITE_PROTECTED)
@@ -548,16 +602,27 @@ def process_write(arg1, address, length):
 def process_seek(arg1, new_pos, mode):
     logger.debug('ACTION_SEEK, arg1: %s, new_pos: %s, mode: %s', arg1, new_pos, mode)
 
+    if arg1 not in open_file_handles:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     f = open_file_handles[arg1].f
     old_pos = f.tell()
 
-    from_what = 0
-    if mode == OFFSET_CURRENT:
-        from_what = 1
+    if mode == OFFSET_BEGINNING:
+        target = new_pos
+    elif mode == OFFSET_CURRENT:
+        target = old_pos + new_pos
     elif mode == OFFSET_END:
-        from_what = 2
+        target = os.fstat(f.fileno()).st_size + new_pos
+    else:
+        return struct.pack('>HH', 0, ERROR_SEEK_ERROR)
 
-    f.seek(new_pos, from_what)
+    # AmigaDOS: seeking before the start or past the end fails with
+    # ERROR_SEEK_ERROR and leaves the position unchanged. Python allowed
+    # both (past EOF silently, negative raised and killed a314fs).
+    if target < 0 or target > os.fstat(f.fileno()).st_size:
+        return struct.pack('>HH', 0, ERROR_SEEK_ERROR)
+
+    f.seek(target, 0)
 
     return struct.pack('>HHi', 1, 0, old_pos)
 
@@ -830,7 +895,14 @@ while not done:
     elif ptype == MSG_DATA:
         address, length = struct.unpack('>II', payload)
         req = read_mem(address + 2, length - 2)
-        res = process_request(req)
+        # Safety net: an exception used to end a314fs.py. The Amiga handler
+        # then read its own request back as the "response" (e.g. success=1
+        # with a garbage lock or FIB), which can corrupt memory and guru.
+        try:
+            res = process_request(req)
+        except Exception:
+            logger.exception('a314fs: request failed, returning error')
+            res = struct.pack('>HH', 0, ERROR_OBJECT_NOT_FOUND)
         write_mem(address + 2, res)
         send_data(stream_id, struct.pack('>I', len(res) + 2))
     elif ptype == MSG_EOS:
