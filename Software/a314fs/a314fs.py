@@ -13,6 +13,7 @@ import glob
 import logging
 import json
 import shutil
+import random
 
 logging.basicConfig(format = '%(levelname)s, %(asctime)s, %(name)s, line %(lineno)d: %(message)s')
 logger = logging.getLogger(__name__)
@@ -214,7 +215,13 @@ class ObjectLock(object):
 
 locks = {}
 
-next_key = 1
+# Keys for locks and file handles start at a random value, so that the keys
+# the Amiga still holds from an earlier run of this service (a314fs connects
+# again after a314d was restarted) are unlikely to name new objects
+def first_key():
+    return random.randrange(0x40000000, 0x7fff0000)
+
+next_key = first_key()
 
 def get_key():
     global next_key
@@ -359,6 +366,28 @@ def mtime_to_dmt(mtime):
     days = max(0, days) # If days are before Amiga epoc
     return (days, mins, ticks)
 
+def dmt_to_mtime(days, mins, ticks):
+    days += 2922 # Days between 1970-01-01 and 1978-01-01
+    return days * 86400 + mins * 60 + ticks // 50
+
+# The FileInfoBlock on the Amiga has room for a name of 106 characters and a
+# comment of 78 (a314fs.c cuts them to that), and the response must fit in
+# the request buffer: 256 bytes, of which the first two are has_response
+FIB_NAME_MAX = 106
+FIB_COMMENT_MAX = 78
+REQ_RES_BUF_SIZE = 256
+
+def to_bstr(s, maxlen):
+    b = s.encode('latin-1', 'ignore')[:maxlen]
+    return bytes([len(b)]) + b
+
+def examine_response(disk_key, type_, size, protection, days, mins, ticks, fn, comment):
+    size = min(size, 2 ** 31 - 1)
+    res = struct.pack('>HHHhIIIII', 1, 0, disk_key, type_, size, protection, days, mins, ticks)
+    res += to_bstr(fn, FIB_NAME_MAX) + to_bstr(comment, FIB_COMMENT_MAX)
+    assert len(res) <= REQ_RES_BUF_SIZE - 2
+    return res
+
 def process_examine_object(key):
     logger.debug('ACTION_EXAMINE_OBJECT, key: %s', key)
     ol = locks[key]
@@ -381,10 +410,7 @@ def process_examine_object(key):
         type_ = ST_USERDIR
         ol.entry_it = os.scandir(path)
 
-    size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
-    return struct.pack('>HHHhIIIII', 1, 0, 666, type_, size, protection, days, mins, ticks) + fn + comment
+    return examine_response(666, type_, size, protection, days, mins, ticks, fn, comment)
 
 def process_examine_next(key, disk_key):
     logger.debug('ACTION_EXAMINE_NEXT, key: %s, disk_key: %s', key, disk_key)
@@ -420,16 +446,14 @@ def process_examine_next(key, disk_key):
         size = 0
         type_ = ST_USERDIR
 
-    size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
-    return struct.pack('>HHHhIIIII', 1, 0, disk_key, type_, size, protection, days, mins, ticks) + fn + comment
+    return examine_response(disk_key, type_, size, protection, days, mins, ticks, fn, comment)
 
 def process_examine_fh(arg1):
     logger.debug('ACTION_EXAMINE_FH, arg1: %s', arg1)
 
     fn = open_file_handles[arg1].f.name
     path = os.path.realpath(fn)
+    fn = os.path.basename(fn)
     days, mins, ticks = mtime_to_dmt(os.path.getmtime(path))
     protection, comment = read_metadata(path)
 
@@ -440,13 +464,10 @@ def process_examine_fh(arg1):
         size = 0
         type_ = ST_USERDIR
 
-    size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
-    return struct.pack('>HHHhIIIII', 1, 0, 666, type_, size, protection, days, mins, ticks) + fn + comment
+    return examine_response(666, type_, size, protection, days, mins, ticks, fn, comment)
 
 
-next_fp = 1
+next_fp = first_key()
 
 open_file_handles = {}
 
@@ -665,6 +686,23 @@ def process_set_protect(key, name, mask):
     else:
         return struct.pack('>HH', 0, ERROR_OBJECT_NOT_FOUND)
 
+def process_set_date(key, name, days, mins, ticks):
+    logger.debug('ACTION_SET_DATE, key: %s, name: %s, date: %s %s %s', key, name, days, mins, ticks)
+
+    cp = find_path(key, name)
+    if cp is None or len(cp) == 0:
+        return struct.pack('>HH', 0, ERROR_OBJECT_NOT_FOUND)
+
+    path = '/'.join(cp)
+    try:
+        mtime = dmt_to_mtime(days, mins, ticks)
+        os.utime(path, (os.stat(path).st_atime, mtime))
+    except PermissionError:
+        return struct.pack('>HH', 0, ERROR_WRITE_PROTECTED)
+    except OSError:
+        return struct.pack('>HH', 0, ERROR_OBJECT_NOT_FOUND)
+    return struct.pack('>HH', 1, 0)
+
 def process_set_comment(key, name, comment):
     logger.debug('ACTION_SET_COMMENT, key: %s, name: %s, comment: %s', key, name, comment)
 
@@ -770,6 +808,10 @@ def process_request(req):
         key, mask, nlen = struct.unpack('>IIB', req[2:11])
         name = req[11:11+nlen].decode('latin-1')
         return process_set_protect(key, name, mask)
+    elif rtype == ACTION_SET_DATE:
+        key, days, mins, ticks, nlen = struct.unpack('>IIIIB', req[2:19])
+        name = req[19:19+nlen].decode('latin-1')
+        return process_set_date(key, name, days, mins, ticks)
     elif rtype == ACTION_SET_COMMENT:
         key, nlen, clen = struct.unpack('>IBB', req[2:8])
         name = req[8:8+nlen].decode('latin-1')
@@ -790,6 +832,15 @@ def process_request(req):
     else:
         logger.warning('Unsupported action %d (a314d/a314fs)', rtype)
         return struct.pack('>HH', 0, ERROR_ACTION_NOT_KNOWN)
+
+def process_request_from_amiga(req):
+    # The Amiga can still hold locks and file handles from an earlier run of
+    # this service: a request about one that isn't known fails
+    try:
+        return process_request(req)
+    except KeyError as e:
+        logger.warning('Unknown lock or file handle %s', e)
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
 
 done = False
 
@@ -830,7 +881,7 @@ while not done:
     elif ptype == MSG_DATA:
         address, length = struct.unpack('>II', payload)
         req = read_mem(address + 2, length - 2)
-        res = process_request(req)
+        res = process_request_from_amiga(req)
         write_mem(address + 2, res)
         send_data(stream_id, struct.pack('>I', len(res) + 2))
     elif ptype == MSG_EOS:
