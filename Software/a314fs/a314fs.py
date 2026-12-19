@@ -3,16 +3,14 @@
 
 # Copyright (c) 2018 Niklas Ekström
 
-import select
-import sys
-import socket
-import time
-import os
-import struct
-import glob
-import logging
 import json
+import logging
+import os
 import shutil
+import socket
+import stat
+import struct
+import sys
 
 logging.basicConfig(format = '%(levelname)s, %(asctime)s, %(name)s, line %(lineno)d: %(message)s')
 logger = logging.getLogger(__name__)
@@ -203,6 +201,9 @@ ST_PIPEFILE         = -5
 
 INFO_BLOCK_SIZE     = 512
 
+FIB_NAME_MAX        = 106   # 2 bytes reserved for BSTR length and null terminator.
+FIB_COMMENT_MAX     = 78    # same as above.
+
 current_stream_id = 0
 
 class ObjectLock(object):
@@ -234,6 +235,8 @@ def find_path(key, name):
 
     if key == 0:
         cp = ()
+    elif key not in locks:
+        return None
     else:
         cp = locks[key].path
 
@@ -252,7 +255,10 @@ def find_path(key, name):
             cp = cp[:-1]
         else:
             p = '.' if len(cp) == 0 else '/'.join(cp)
-            entries = os.listdir(p)
+            try:
+                entries = os.listdir(p)
+            except OSError:
+                return None
             found = False
             for e in entries:
                 if comp.lower() == e.lower():
@@ -283,10 +289,10 @@ def read_metadata(path):
                 except ValueError:
                     pass
             elif line[0] == 'c':
-                comment = line[1:].strip()[:79]
+                comment = line[1:].strip()[:FIB_COMMENT_MAX]
         f.close()
-    except FileNotFoundError:
-        pass
+    except Exception as e:
+        logger.warning('Failed to read metadata for file %s: %s', path, e)
     return (protection, comment)
 
 def write_metadata(path, protection=None, comment=None):
@@ -305,7 +311,7 @@ def write_metadata(path, protection=None, comment=None):
         f.write('p' + str(protection) + '\n')
         f.write('c' + comment + '\n')
         f.close()
-    except FileNotFoundError as e:
+    except Exception as e:
         logger.warning('Failed to write metadata for file %s: %s', path, e)
         return False
     return True
@@ -333,6 +339,8 @@ def process_free_lock(key):
 
 def process_copy_dir(prev_key):
     logger.debug('ACTION_COPY_DIR, prev_key: %s', prev_key)
+    if prev_key not in locks:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     ol = locks[prev_key]
     key = get_key()
     locks[key] = ObjectLock(key, ol.mode, ol.path)
@@ -340,6 +348,8 @@ def process_copy_dir(prev_key):
 
 def process_parent(prev_key):
     logger.debug('ACTION_PARENT, prev_key: %s', prev_key)
+    if prev_key not in locks:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     ol = locks[prev_key]
     if len(ol.path) == 0:
         key = 0
@@ -347,6 +357,10 @@ def process_parent(prev_key):
         key = get_key()
         locks[key] = ObjectLock(key, SHARED_LOCK, ol.path[:-1])
     return struct.pack('>HHI', 1, 0, key)
+
+def encode_fib_field(s, max_len):
+    b = s.encode('latin-1', 'replace')[:max_len]
+    return bytes((len(b),)) + b
 
 def mtime_to_dmt(mtime):
     mtime = int(mtime)
@@ -361,34 +375,59 @@ def mtime_to_dmt(mtime):
 
 def process_examine_object(key):
     logger.debug('ACTION_EXAMINE_OBJECT, key: %s', key)
-    ol = locks[key]
-
-    if len(ol.path) == 0:
+    if key == 0:
         fn = 'PiDisk'
         path = '.'
+    elif key not in locks:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     else:
-        fn = ol.path[-1]
-        path = '/'.join(ol.path)
+        ol = locks[key]
 
-    days, mins, ticks = mtime_to_dmt(os.path.getmtime(path))
-    protection, comment = read_metadata(path)
+        if len(ol.path) == 0:
+            fn = 'PiDisk'
+            path = '.'
+        else:
+            fn = ol.path[-1]
+            path = '/'.join(ol.path)
 
-    if os.path.isfile(path):
-        size = os.path.getsize(path)
-        type_ = ST_FILE
-    else:
-        size = 0
-        type_ = ST_USERDIR
-        ol.entry_it = os.scandir(path)
+    try:
+        st = os.stat(path)
+        days, mins, ticks = mtime_to_dmt(st.st_mtime)
+        protection, comment = read_metadata(path)
+
+        if key == 0:
+            size = 0
+            type_ = ST_ROOT
+        elif stat.S_ISDIR(st.st_mode):
+            size = 0
+            type_ = ST_ROOT if len(ol.path) == 0 else ST_USERDIR
+            ol.entry_it = os.scandir(path)
+        elif stat.S_ISREG(st.st_mode):
+            size = st.st_size
+            type_ = ST_FILE
+        else:
+            logger.warning('Unable to examine %s of unsupported type', path)
+            return struct.pack('>HH', 0, ERROR_OBJECT_NOT_FOUND)
+    except OSError as e:
+        logger.warning('Unable to examine %s: %s', path, e)
+        return struct.pack('>HH', 0, ERROR_OBJECT_NOT_FOUND)
 
     size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
+    fn = encode_fib_field(fn, FIB_NAME_MAX)
+    comment = encode_fib_field(comment, FIB_COMMENT_MAX)
     return struct.pack('>HHHhIIIII', 1, 0, 666, type_, size, protection, days, mins, ticks) + fn + comment
 
 def process_examine_next(key, disk_key):
     logger.debug('ACTION_EXAMINE_NEXT, key: %s, disk_key: %s', key, disk_key)
+    if key == 0:
+        return struct.pack('>HH', 0, ERROR_OBJECT_WRONG_TYPE)
+    if key not in locks:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
+
     ol = locks[key]
+
+    if ol.entry_it is None:
+        return struct.pack('>HH', 0, ERROR_NO_MORE_ENTRIES)
 
     if len(ol.path) == 0:
         path = '.'
@@ -398,51 +437,55 @@ def process_examine_next(key, disk_key):
     if not os.path.isdir(path):
         return struct.pack('>HH', 0, ERROR_OBJECT_WRONG_TYPE)
 
-    disk_key += 1
+    disk_key = (disk_key + 1) & 0x7fff
 
-    entry = next(ol.entry_it, None)
-    while entry and entry.name.endswith(METAFILE_EXTENSION):
+    while True:
         entry = next(ol.entry_it, None)
-
-    if not entry:
-        return struct.pack('>HH', 0, ERROR_NO_MORE_ENTRIES)
+        if not entry:
+            ol.entry_it = None
+            return struct.pack('>HH', 0, ERROR_NO_MORE_ENTRIES)
+        if entry.name.endswith(METAFILE_EXTENSION):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            continue
+        break
 
     fn = entry.name
     path = ('/'.join(ol.path + (fn,)))
 
-    days, mins, ticks = mtime_to_dmt(entry.stat().st_mtime)
+    days, mins, ticks = mtime_to_dmt(st.st_mtime)
     protection, comment = read_metadata(path)
 
-    if os.path.isfile(path):
-        size = os.path.getsize(path)
-        type_ = ST_FILE
-    else:
+    if stat.S_ISDIR(st.st_mode):
         size = 0
         type_ = ST_USERDIR
+    else:
+        size = st.st_size
+        type_ = ST_FILE
 
     size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
+    fn = encode_fib_field(fn, FIB_NAME_MAX)
+    comment = encode_fib_field(comment, FIB_COMMENT_MAX)
     return struct.pack('>HHHhIIIII', 1, 0, disk_key, type_, size, protection, days, mins, ticks) + fn + comment
 
 def process_examine_fh(arg1):
     logger.debug('ACTION_EXAMINE_FH, arg1: %s', arg1)
+    if arg1 not in open_file_handles:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
 
-    fn = open_file_handles[arg1].f.name
-    path = os.path.realpath(fn)
-    days, mins, ticks = mtime_to_dmt(os.path.getmtime(path))
-    protection, comment = read_metadata(path)
-
-    if os.path.isfile(path):
-        size = os.path.getsize(path)
-        type_ = ST_FILE
-    else:
-        size = 0
-        type_ = ST_USERDIR
-
-    size = min(size, 2 ** 31 - 1)
-    fn = (chr(len(fn)) + fn).encode('latin-1', 'ignore')
-    comment = (chr(len(comment)) + comment).encode('latin-1', 'ignore')
+    f = open_file_handles[arg1].f
+    st = os.fstat(f.fileno())
+    fn = os.path.basename(f.name)
+    days, mins, ticks = mtime_to_dmt(st.st_mtime)
+    protection, comment = read_metadata(f.name)
+    type_ = ST_FILE
+    size = min(st.st_size, 2 ** 31 - 1)
+    fn = encode_fib_field(fn, FIB_NAME_MAX)
+    comment = encode_fib_field(comment, FIB_COMMENT_MAX)
     return struct.pack('>HHHhIIIII', 1, 0, 666, type_, size, protection, days, mins, ticks) + fn + comment
 
 
@@ -477,7 +520,7 @@ def process_findxxx(mode, key, name):
         return struct.pack('>HH', 0, ERROR_OBJECT_NOT_FOUND)
 
     path = '/'.join(cp)
-    if len(cp) == 0 or os.path.isdir(path):
+    if len(cp) == 0 or (os.path.exists(path) and not os.path.isfile(path)):
         return struct.pack('>HH', 0, ERROR_OBJECT_WRONG_TYPE)
 
     # TODO: Must check if there already exists a non-compatible lock for this path.
@@ -522,6 +565,8 @@ def process_findxxx(mode, key, name):
 
 def process_read(arg1, address, length):
     logger.debug('ACTION_READ, arg1: %s, address: %s, length: %s', arg1, address, length)
+    if arg1 not in open_file_handles:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     protection = open_file_handles[arg1].p
     if protection & 0x8:
         return struct.pack('>HH', 0, ERROR_READ_PROTECTED)
@@ -533,6 +578,8 @@ def process_read(arg1, address, length):
 
 def process_write(arg1, address, length):
     logger.debug('ACTION_WRITE, arg1: %s, address: %s, length: %s', arg1, address, length)
+    if arg1 not in open_file_handles:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
     protection = open_file_handles[arg1].p
     if protection & 0x4:
         return struct.pack('>HH', 0, ERROR_WRITE_PROTECTED)
@@ -541,23 +588,33 @@ def process_write(arg1, address, length):
     f.seek(0, 1)
     try:
         f.write(data)
+        f.flush()
     except IOError:
         return struct.pack('>HH', 0, ERROR_DISK_FULL)
     return struct.pack('>HHI', 1, 0, length)
 
 def process_seek(arg1, new_pos, mode):
     logger.debug('ACTION_SEEK, arg1: %s, new_pos: %s, mode: %s', arg1, new_pos, mode)
+    if arg1 not in open_file_handles:
+        return struct.pack('>HH', 0, ERROR_INVALID_LOCK)
 
     f = open_file_handles[arg1].f
     old_pos = f.tell()
+    file_size = os.fstat(f.fileno()).st_size
 
-    from_what = 0
-    if mode == OFFSET_CURRENT:
-        from_what = 1
+    if mode == OFFSET_BEGINNING:
+        target = new_pos
+    elif mode == OFFSET_CURRENT:
+        target = old_pos + new_pos
     elif mode == OFFSET_END:
-        from_what = 2
+        target = file_size + new_pos
+    else:
+        return struct.pack('>HH', 0, ERROR_SEEK_ERROR)
 
-    f.seek(new_pos, from_what)
+    if target < 0 or target > file_size:
+        return struct.pack('>HH', 0, ERROR_SEEK_ERROR)
+
+    f.seek(target)
 
     return struct.pack('>HHi', 1, 0, old_pos)
 
@@ -668,7 +725,7 @@ def process_set_protect(key, name, mask):
 def process_set_comment(key, name, comment):
     logger.debug('ACTION_SET_COMMENT, key: %s, name: %s, comment: %s', key, name, comment)
 
-    if len(comment) > 79:
+    if len(comment) > FIB_COMMENT_MAX:
         return struct.pack('>HH', 0, ERROR_COMMENT_TOO_BIG)
 
     cp = find_path(key, name)
