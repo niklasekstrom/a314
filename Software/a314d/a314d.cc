@@ -998,6 +998,12 @@ static int init_server_socket()
         return -1;
     }
 
+    // Without SO_REUSEADDR a quick "systemctl restart a314d" fails with
+    // "Bind to localhost:7110 failed" for about a minute (TIME_WAIT of the
+    // connections the old a314d closed), and no a314d runs at all.
+    int reuse = 1;
+    setsockopt(server_socket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
     struct sockaddr_in address;
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = INADDR_ANY;
