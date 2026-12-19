@@ -12,6 +12,7 @@
 #include <netinet/tcp.h>
 
 #include <sys/epoll.h>
+#include <sys/wait.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -998,6 +999,11 @@ static int init_server_socket()
         return -1;
     }
 
+    // So that a314d can be restarted straight away, while connections from
+    // the previous run are still in TIME_WAIT
+    int one = 1;
+    setsockopt(server_socket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
     struct sockaddr_in address;
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = INADDR_ANY;
@@ -1022,8 +1028,13 @@ static void shutdown_server_socket()
     server_socket = -1;
 }
 
+// Set when SIGTERM came: epoll_pwait() is also interrupted (EINTR) by
+// other things, e.g. a debugger attaching, which mustn't stop a314d
+static volatile sig_atomic_t got_sigterm = 0;
+
 static void sigterm_handler(int signo)
 {
+    got_sigterm = 1;
 }
 
 static void init_sigterm()
@@ -1190,19 +1201,38 @@ static void handle_msg_deregister_req(ClientConnection *cc)
     create_and_send_msg(cc, MSG_DEREGISTER_RES, 0, &result, 1);
 }
 
+// The largest piece of shared memory read or written at a time: reads and
+// writes go through tx_buf and rx_buf (64 kB, with a few bytes of header
+// for SPI), so a service asking for more must not overrun them.
+#define MAX_MEM_CHUNK           32768
+
 static void handle_msg_read_mem_req(ClientConnection *cc)
 {
     uint32_t address = *(uint32_t *)&(cc->payload[0]);
     uint32_t length = *(uint32_t *)&(cc->payload[4]);
 
+    if (length <= MAX_MEM_CHUNK)
+    {
 #if defined(MODEL_TD)
-    // This is an optimization to save a memcpy.
-    spi_read_shm_rxbuf(address, length);
-    create_and_send_msg(cc, MSG_READ_MEM_RES, 0, &rx_buf[READ_SRAM_HDR_LEN], length);
+        // This is an optimization to save a memcpy.
+        spi_read_shm_rxbuf(address, length);
+        create_and_send_msg(cc, MSG_READ_MEM_RES, 0, &rx_buf[READ_SRAM_HDR_LEN], length);
 #else
-    read_shm(rx_buf, address, length);
-    create_and_send_msg(cc, MSG_READ_MEM_RES, 0, rx_buf, length);
+        read_shm(rx_buf, address, length);
+        create_and_send_msg(cc, MSG_READ_MEM_RES, 0, rx_buf, length);
 #endif
+        return;
+    }
+
+    // More than fits in rx_buf: read it a piece at a time
+    std::vector<uint8_t> data(length);
+    for (uint32_t done = 0; done < length; )
+    {
+        uint32_t n = std::min<uint32_t>(length - done, MAX_MEM_CHUNK);
+        read_shm(&data[done], address + done, n);
+        done += n;
+    }
+    create_and_send_msg(cc, MSG_READ_MEM_RES, 0, &data[0], length);
 }
 
 static void handle_msg_write_mem_req(ClientConnection *cc)
@@ -1210,7 +1240,13 @@ static void handle_msg_write_mem_req(ClientConnection *cc)
     uint32_t address = *(uint32_t *)&(cc->payload[0]);
     uint32_t length = cc->payload.size() - 4;
 
-    write_shm(address, &(cc->payload[4]), length);
+    // A piece at a time, so as not to overrun tx_buf
+    for (uint32_t done = 0; done < length; )
+    {
+        uint32_t n = std::min<uint32_t>(length - done, MAX_MEM_CHUNK);
+        write_shm(address + done, &(cc->payload[4 + done]), n);
+        done += n;
+    }
 
     create_and_send_msg(cc, MSG_WRITE_MEM_RES, 0, nullptr, 0);
 }
@@ -1389,8 +1425,71 @@ static void create_and_enqueue_packet(LogicalChannel *ch, uint8_t type, uint8_t 
         memcpy(&pb.data[0], data, length);
 }
 
+// Tells the Amiga that a stream it believes open is gone: a channel with
+// only a RESET in its queue, which goes away once the RESET is sent. Used
+// for streams this a314d knows nothing of, e.g. after a314d was restarted
+// without closing them (it crashed): the Amiga's a314.device closes such a
+// stream on the RESET, and its program connects again; a RESET for a
+// stream the Amiga doesn't have is ignored there.
+static void reset_unknown_channel(int channel_id)
+{
+    channels.emplace_back();
+
+    auto &ch = channels.back();
+    ch.channel_id = channel_id;
+    ch.association = nullptr;
+    ch.stream_id = 0;
+    ch.got_eos_from_ami = false;
+    ch.got_eos_from_client = false;
+
+    create_and_enqueue_packet(&ch, PKT_RESET, nullptr, 0);
+}
+
+static LogicalChannel *find_channel(int channel_id)
+{
+    for (auto &ch : channels)
+        if (ch.channel_id == channel_id)
+            return &ch;
+    return nullptr;
+}
+
+// Set until the first time the Amiga is heard from: then every stream id
+// that a314d has no channel for is reset (see reset_unknown_channel)
+static bool reset_stale_streams = true;
+
+static void reset_stale_streams_once()
+{
+    if (!reset_stale_streams)
+        return;
+    reset_stale_streams = false;
+
+    int n = 0;
+    // a314.device gives streams odd ids
+    for (int id = 1; id < 256; id += 2)
+    {
+        if (!find_channel(id))
+        {
+            reset_unknown_channel(id);
+            n++;
+        }
+    }
+    logger_info("Reset %d stream ids, in case the Amiga still has streams from before a314d started\n", n);
+}
+
 static void handle_pkt_connect(int channel_id, uint8_t *data, int plen)
 {
+    for (auto it = channels.begin(); it != channels.end(); it++)
+    {
+        if (it->channel_id == channel_id && it->association == nullptr)
+        {
+            // Only a RESET waiting to be sent (reset_unknown_channel):
+            // the Amiga has already moved on and reuses the id
+            clear_packet_queue(&*it);
+            channels.erase(it);
+            break;
+        }
+    }
+
     for (auto &ch : channels)
     {
         if (ch.channel_id == channel_id)
@@ -1451,6 +1550,11 @@ static void handle_pkt_connect(int channel_id, uint8_t *data, int plen)
             }
             else if (child == 0)
             {
+                // a314d blocks SIGTERM (see init_sigterm), and a blocked
+                // signal stays blocked across exec. Unblock it, so that the
+                // service can be stopped with SIGTERM.
+                sigprocmask(SIG_SETMASK, &original_sigset, NULL);
+
                 close(fds[0]);
                 int fd = fds[1];
 
@@ -1463,6 +1567,10 @@ static void handle_pkt_connect(int channel_id, uint8_t *data, int plen)
                 args_arr.push_back(nullptr);
 
                 execvp(on_demand.program.c_str(), (char* const*) &args_arr[0]);
+
+                // The exec failed: this copy of a314d must not keep running
+                // alongside the real one
+                _exit(127);
             }
             else
             {
@@ -1526,20 +1634,26 @@ static void handle_pkt_connect(int channel_id, uint8_t *data, int plen)
 
 static void handle_pkt_data(int channel_id, uint8_t *data, int plen)
 {
-    for (auto &ch : channels)
+    LogicalChannel *ch = find_channel(channel_id);
+    if (!ch)
     {
-        if (ch.channel_id == channel_id)
-        {
-            if (ch.association != nullptr && !ch.got_eos_from_ami)
-                create_and_send_msg(ch.association, MSG_DATA, ch.stream_id, data, plen);
-
-            break;
-        }
+        // A stream a314d doesn't know (from before it started)
+        reset_unknown_channel(channel_id);
+        return;
     }
+
+    if (ch->association != nullptr && !ch->got_eos_from_ami)
+        create_and_send_msg(ch->association, MSG_DATA, ch->stream_id, data, plen);
 }
 
 static void handle_pkt_eos(int channel_id)
 {
+    if (!find_channel(channel_id))
+    {
+        reset_unknown_channel(channel_id);
+        return;
+    }
+
     for (auto &ch : channels)
     {
         if (ch.channel_id == channel_id)
@@ -1776,6 +1890,7 @@ static void handle_a314_irq()
     read_channel_status();
 
     receive_from_a2r();
+    reset_stale_streams_once();
     flush_send_queue();
 
     write_channel_status();
@@ -1806,6 +1921,7 @@ static void handle_a314_irq()
         read_channel_status();
 
         receive_from_a2r();
+        reset_stale_streams_once();
         flush_send_queue();
 
         write_channel_status();
@@ -1856,6 +1972,7 @@ static void handle_a314_irq()
     }
 
     receive_from_a2r();
+    reset_stale_streams_once();
     flush_send_queue();
 
     write_channel_status();
@@ -2031,10 +2148,18 @@ static void main_loop()
 
     while (!done)
     {
+        // Collect services that have exited, so that they don't stay
+        // around as zombie processes. The services are the only child
+        // processes a314d starts.
+        while (waitpid(-1, NULL, WNOHANG) > 0)
+            ;
+
         struct epoll_event ev;
         int n = epoll_pwait(epfd, &ev, 1, 1000, &original_sigset);
         if (n == -1)
         {
+            if (errno == EINTR && !got_sigterm)
+                continue;
             if (errno == EINTR)
             {
                 logger_info("Received SIGTERM\n");
@@ -2147,8 +2272,11 @@ int main(int argc, char **argv)
 
     load_config_file(conf_filename.c_str());
 
-    if (init_driver() == 0)
+    // A failure to start is reported in the exit status, so that systemd
+    // shows it
+    int rc = init_driver() == 0 ? 0 : 1;
+    if (rc == 0)
         main_loop();
     shutdown_driver();
-    return 0;
+    return rc;
 }
